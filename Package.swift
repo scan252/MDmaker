@@ -4,16 +4,22 @@ import PackageDescription
 let package = Package(
     name: "MDmaker",
     platforms: [.macOS(.v14)],
-    dependencies: [
-        .package(url: "https://github.com/JohnSundell/Ink.git", from: "0.6.0"),
-    ],
     targets: [
+        // 内嵌的 cmark-gfm（GitHub 官方 C 库），头文件全部公开
+        .target(
+            name: "cmark-gfm",
+            path: "Sources/cmark-gfm",
+            publicHeadersPath: "include"
+        ),
         .executableTarget(
             name: "MDmaker",
             dependencies: [
-                .product(name: "Ink", package: "Ink"),
+                .target(name: "cmark-gfm"),
             ],
-            path: "Sources/MDmaker"
+            path: "Sources/MDmaker",
+            resources: [
+                .copy("Resources"),
+            ]
         ),
     ]
 )
