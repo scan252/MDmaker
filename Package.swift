@@ -21,5 +21,12 @@ let package = Package(
                 .copy("Resources"),
             ]
         ),
+        .testTarget(
+            name: "MDmakerTests",
+            dependencies: [
+                .target(name: "MDmaker"),
+            ],
+            path: "Tests/MDmakerTests"
+        ),
     ]
 )

@@ -1,173 +1,350 @@
 import SwiftUI
 import WebKit
+import AppKit
 
-/// Markdown 预览容器。
-/// - 图片相对路径：Swift 端统一内联为 data URI（MarkdownParser.inlineLocalImages，带缓存）
-/// - 内容注入：比较原始 body 判定变更；注入前后保持滚动位置（编辑时预览不跳顶）
-/// - 链接：外部 http(s) 交给系统浏览器打开，预览区不被导航劫持；同页锚点放行
-/// - 代码高亮：highlight.js 以用户脚本注入（bundle 内嵌，无 CDN 依赖）；无资源时静默跳过
-/// - 深色模式：CSS @media (prefers-color-scheme: dark) 由 WebView 跟随系统实时生效
+/// 弱引用包装 WKScriptMessageHandler，防止 WKUserContentController 强持有 Coordinator 造成循环引用
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+
+    init(target: WKScriptMessageHandler) {
+        self.target = target
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
 struct WebView: NSViewRepresentable {
-    let htmlBody: String      // 仅 body 部分（Markdown -> HTML，不含 <html><head>）
-    let css: String           // 独立的 CSS
-    let baseURL: URL?         // 当前文件所在目录，用于内联相对路径图片
-    /// 编辑器传来的滚动比例（0~1），单向同步：编辑器 -> 预览
+    let htmlBody: String
+    let css: String
+    let baseURL: URL?
     var scrollRatio: CGFloat = 0
+    var fontSizePx: Double = 15.5
+    var wideLayout: Bool = false
+
+    // 页内查找控制
+    var findQuery: String = ""
+    var isFindBarVisible: Bool = false
+    var findStepToken: Int = 0
+    var findForward: Bool = true
+
+    // TOC 章节滚动请求
+    var headingScrollTarget: String?
+    var headingScrollToken: Int = 0
+
+    // 交互事件回调
+    var onToggleTask: ((Int) -> Void)?
+    var onActiveHeadingChange: ((String) -> Void)?
+    var onFindResult: ((Int, Int) -> Void)?
+    var onLocalLink: ((URL, String?) -> Void)?
+    var onDoubleClickLine: ((Int) -> Void)?
+
+    private static let messageHandlerName = "mdmaker"
 
     func makeNSView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        // 代码高亮脚本（bundle 内嵌）
-        if let hljs = Self.highlightScript() {
-            let userScript = WKUserScript(source: hljs, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
-            config.userContentController.addUserScript(userScript)
+        let controller = config.userContentController
+
+        // 1. 注入 highlight.js（安全读取，不依赖 Bundle.module）
+        if let hljs = ResourceLoader.highlightScript() {
+            let hlScript = WKUserScript(source: hljs, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+            controller.addUserScript(hlScript)
         }
+        // 2. 注入预览交互增强运行时（代码复制、checkbox 回写、图片灯箱、页内查找、TOC 追踪）
+        let runtimeScript = WKUserScript(
+            source: HTMLTemplate.previewRuntimeScript,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        )
+        controller.addUserScript(runtimeScript)
+        controller.add(WeakScriptMessageHandler(target: context.coordinator), name: Self.messageHandlerName)
+
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.underPageBackgroundColor = .clear
         webView.navigationDelegate = context.coordinator
-        // 首次加载完整文档（图片已内联为 data URI）
+
+        let coordinator = context.coordinator
+        coordinator.parent = self
+
         let prepared = MarkdownParser.inlineLocalImages(htmlBody, baseURL: baseURL)
-        context.coordinator.lastRawBody = htmlBody
-        context.coordinator.pendingBody = prepared
-        let fullHTML = HTMLTemplate.document(withBody: prepared, css: css)
+        coordinator.loadedRawBody = htmlBody
+        coordinator.pendingRawBody = nil
+        coordinator.lastScrollRatio = scrollRatio
+        coordinator.lastFontSizePx = fontSizePx
+        coordinator.lastWideLayout = wideLayout
+        coordinator.isFirstLoad = true
+
+        let fullHTML = HTMLTemplate.document(
+            withBody: prepared,
+            css: css,
+            fontSizePx: fontSizePx,
+            wideLayout: wideLayout
+        )
         webView.loadHTMLString(fullHTML, baseURL: nil)
-        context.coordinator.isFirstLoad = true
-        context.coordinator.lastScrollRatio = scrollRatio
         return webView
     }
 
     func updateNSView(_ nsView: WKWebView, context: Context) {
         let coordinator = context.coordinator
+        coordinator.parent = self
 
-        // 页面尚未完成首次加载，存起来等 didFinish 后再注入
+        // 首次文档尚未加载完成：仅在内容相较初始加载发生变更时暂存待补注入内容，避免 didFinish 重复刷同一份 DOM
         if coordinator.isFirstLoad {
-            coordinator.lastRawBody = htmlBody
-            coordinator.pendingBody = MarkdownParser.inlineLocalImages(htmlBody, baseURL: baseURL)
+            if htmlBody != coordinator.loadedRawBody {
+                coordinator.pendingRawBody = htmlBody
+            }
+            if headingScrollToken != coordinator.lastHeadingScrollToken {
+                coordinator.lastHeadingScrollToken = headingScrollToken
+                coordinator.pendingHeadingID = headingScrollTarget
+            }
             return
         }
 
-        // 内容变化（以原始 body 为基准比较，避免与内联后的结果恒不等导致反复重注入）
-        if coordinator.lastRawBody != htmlBody {
-            coordinator.lastRawBody = htmlBody
-            coordinator.pendingBody = MarkdownParser.inlineLocalImages(htmlBody, baseURL: baseURL)
-            coordinator.injectBody(into: nsView, keepScroll: true)
+        // 1. 字号与宽屏版心实时无刷更新
+        if abs(coordinator.lastFontSizePx - fontSizePx) > 0.05 || coordinator.lastWideLayout != wideLayout {
+            coordinator.lastFontSizePx = fontSizePx
+            coordinator.lastWideLayout = wideLayout
+            coordinator.applyAppearance(fontSizePx: fontSizePx, wideLayout: wideLayout, to: nsView)
         }
 
-        // 编辑器滚动同步
-        if abs(coordinator.lastScrollRatio - scrollRatio) > 0.0001 {
+        // 2. 文档内容增量更新（保持滚动位置）
+        if coordinator.loadedRawBody != htmlBody {
+            coordinator.loadedRawBody = htmlBody
+            let prepared = MarkdownParser.inlineLocalImages(htmlBody, baseURL: baseURL)
+            coordinator.injectBody(prepared, into: nsView, keepScroll: true)
+        }
+
+        // 3. 编辑器 -> 预览滚动同步
+        if abs(coordinator.lastScrollRatio - scrollRatio) > 0.0005 {
             coordinator.lastScrollRatio = scrollRatio
             coordinator.applyScrollRatio(scrollRatio, to: nsView)
         }
+
+        // 4. TOC 点击滚动定位
+        if coordinator.lastHeadingScrollToken != headingScrollToken {
+            coordinator.lastHeadingScrollToken = headingScrollToken
+            if let target = headingScrollTarget, !target.isEmpty {
+                coordinator.scrollToHeading(target, in: nsView)
+            }
+        }
+
+        // 5. 页内查找状态同步
+        if !isFindBarVisible {
+            if coordinator.wasFindBarVisible {
+                coordinator.wasFindBarVisible = false
+                coordinator.lastFindQuery = ""
+                nsView.evaluateJavaScript("window.__mdmaker && window.__mdmaker.clearFind();", completionHandler: nil)
+            }
+        } else {
+            coordinator.wasFindBarVisible = true
+            if coordinator.lastFindQuery != findQuery {
+                coordinator.lastFindQuery = findQuery
+                coordinator.runFind(query: findQuery, in: nsView)
+            }
+            if coordinator.lastFindStepToken != findStepToken {
+                coordinator.lastFindStepToken = findStepToken
+                let fn = findForward ? "findNext" : "findPrevious"
+                nsView.evaluateJavaScript("window.__mdmaker && window.__mdmaker.\(fn)();", completionHandler: nil)
+            }
+        }
+    }
+
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
+        nsView.configuration.userContentController.removeScriptMessageHandler(forName: Self.messageHandlerName)
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(parent: self)
     }
 
     // MARK: - Coordinator
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
-        /// 原始 body（变更比较基准）
-        var lastRawBody: String = ""
-        /// 内联图片后的 body（注入载荷）
-        var pendingBody: String = ""
+    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+        var parent: WebView
+        var loadedRawBody: String = ""
+        var pendingRawBody: String?
+        var pendingHeadingID: String?
         var isFirstLoad = true
-        var lastScrollRatio: CGFloat = 0
 
-        /// 注入新 body；keepScroll 为 true 时替换前后保持滚动位置
-        func injectBody(into webView: WKWebView, keepScroll: Bool) {
-            guard let jsonData = try? JSONSerialization.data(withJSONObject: [pendingBody], options: []),
-                  let jsonString = String(data: jsonData, encoding: .utf8) else {
-                return
-            }
-            let scrollPart = keepScroll ? """
-                const sy = window.scrollY;
-                document.body.innerHTML = (\(jsonString))[0];
-                enhance();
-                window.scrollTo(0, sy);
-            """ : """
-                document.body.innerHTML = (\(jsonString))[0];
-                enhance();
-            """
-            let js = """
-            (function() {
-                function enhance() {
-                    try {
-                        if (window.hljs) {
-                            document.querySelectorAll('pre code:not(.hljs)').forEach(function(block) {
-                                window.hljs.highlightElement(block);
-                            });
-                        }
-                    } catch(e) { console.error('enhance failed', e); }
-                }
-                try {
-                    \(scrollPart)
-                } catch(e) {
-                    console.error('预览渲染失败', e);
-                }
-            })();
-            """
-            webView.evaluateJavaScript(js) { _, _ in }
+        var lastScrollRatio: CGFloat = 0
+        var lastFontSizePx: Double = 15.5
+        var lastWideLayout: Bool = false
+
+        var wasFindBarVisible = false
+        var lastFindQuery = ""
+        var lastFindStepToken = 0
+
+        var lastHeadingScrollToken = 0
+        private var lastReportedHeadingID: String?
+
+        init(parent: WebView) {
+            self.parent = parent
+        }
+
+        func injectBody(_ preparedBody: String, into webView: WKWebView, keepScroll: Bool) {
+            guard let jsonString = Self.jsonLiteral(preparedBody) else { return }
+            let js = "window.__mdmaker && window.__mdmaker.updateBody(\(jsonString), \(keepScroll ? "true" : "false"));"
+            webView.evaluateJavaScript(js, completionHandler: nil)
         }
 
         func applyScrollRatio(_ ratio: CGFloat, to webView: WKWebView) {
             let r = Double(max(min(ratio, 1), 0))
-            let js = """
-            (function() {
-                const scrollable = Math.max(document.documentElement.scrollHeight - window.innerHeight, 0);
-                window.scrollTo(0, scrollable * \(r));
-            })();
-            """
-            webView.evaluateJavaScript(js) { _, _ in }
+            webView.evaluateJavaScript("window.__mdmaker && window.__mdmaker.scrollToRatio(\(r));", completionHandler: nil)
+        }
+
+        func applyAppearance(fontSizePx: Double, wideLayout: Bool, to webView: WKWebView) {
+            let js = String(
+                format: "window.__mdmaker && window.__mdmaker.setAppearance(%.1f, %@);",
+                fontSizePx,
+                wideLayout ? "true" : "false"
+            )
+            webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+
+        func scrollToHeading(_ id: String, in webView: WKWebView) {
+            guard let jsonID = Self.jsonLiteral(id) else { return }
+            webView.evaluateJavaScript("window.__mdmaker && window.__mdmaker.scrollToHeading(\(jsonID));", completionHandler: nil)
+        }
+
+        func runFind(query: String, in webView: WKWebView) {
+            guard let jsonQuery = Self.jsonLiteral(query) else { return }
+            webView.evaluateJavaScript("window.__mdmaker && window.__mdmaker.findInPage(\(jsonQuery));", completionHandler: nil)
+        }
+
+        private static func jsonLiteral(_ string: String) -> String? {
+            guard let data = try? JSONSerialization.data(withJSONObject: [string], options: []),
+                  let arrStr = String(data: data, encoding: .utf8),
+                  arrStr.count >= 2 else {
+                return nil
+            }
+            return "(\(arrStr))[0]"
+        }
+
+        // MARK: WKScriptMessageHandler
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard let dict = message.body as? [String: Any],
+                  let type = dict["type"] as? String else { return }
+
+            switch type {
+            case "copy":
+                if let text = dict["text"] as? String {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+
+            case "toggleTask":
+                if let index = dict["index"] as? Int {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.parent.onToggleTask?(index)
+                    }
+                }
+
+            case "activeHeading":
+                if let id = dict["id"] as? String, id != lastReportedHeadingID {
+                    lastReportedHeadingID = id
+                    DispatchQueue.main.async { [weak self] in
+                        self?.parent.onActiveHeadingChange?(id)
+                    }
+                }
+
+            case "findResult":
+                let current = dict["current"] as? Int ?? 0
+                let total = dict["total"] as? Int ?? 0
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.onFindResult?(current, total)
+                }
+
+            case "localLink":
+                if let rawHref = dict["href"] as? String {
+                    handleLocalHref(rawHref)
+                }
+
+            case "doubleClickLine":
+                if let line = dict["line"] as? Int {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.parent.onDoubleClickLine?(line)
+                    }
+                }
+
+            default:
+                break
+            }
+        }
+
+        private func handleLocalHref(_ rawHref: String) {
+            let parts = rawHref.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+            let rawPath = String(parts[0])
+            let rawAnchor = parts.count > 1 ? (String(parts[1]).removingPercentEncoding ?? String(parts[1])) : nil
+            let decodedPath = rawPath.removingPercentEncoding ?? rawPath
+
+            let resolvedURL: URL?
+            if decodedPath.lowercased().hasPrefix("file://"), let u = URL(string: rawPath) ?? URL(string: decodedPath) {
+                resolvedURL = u
+            } else if decodedPath.hasPrefix("/") {
+                resolvedURL = URL(fileURLWithPath: decodedPath)
+            } else if decodedPath.hasPrefix("~/") {
+                resolvedURL = URL(fileURLWithPath: (decodedPath as NSString).expandingTildeInPath)
+            } else if let base = parent.baseURL, !decodedPath.isEmpty {
+                resolvedURL = base.appendingPathComponent(decodedPath)
+            } else {
+                resolvedURL = nil
+            }
+
+            if let target = resolvedURL {
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.onLocalLink?(target, rawAnchor)
+                }
+            }
         }
 
         // MARK: WKNavigationDelegate
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            if isFirstLoad {
-                isFirstLoad = false
-                if !pendingBody.isEmpty {
-                    injectBody(into: webView, keepScroll: false)
-                }
+            guard isFirstLoad else { return }
+            isFirstLoad = false
+            // 仅当首次加载过程中内容又发生了变化时才执行补注入
+            if let newerRaw = pendingRawBody, newerRaw != loadedRawBody {
+                loadedRawBody = newerRaw
+                pendingRawBody = nil
+                let prepared = MarkdownParser.inlineLocalImages(newerRaw, baseURL: parent.baseURL)
+                injectBody(prepared, into: webView, keepScroll: false)
+            }
+            if let anchor = pendingHeadingID ?? parent.headingScrollTarget,
+               parent.headingScrollToken > 0 {
+                pendingHeadingID = nil
+                scrollToHeading(anchor, in: webView)
             }
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            isFirstLoad = false // 兜底：首次加载失败也不能让预览永久停更
+            isFirstLoad = false
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             isFirstLoad = false
         }
 
-        /// 链接策略：预览区不被导航劫持。
-        /// - 同页锚点（无 scheme 或 about: 文档内的 fragment）：放行
-        /// - http(s)：交给系统浏览器
-        /// - 其他（相对路径 .md 等）：忽略（避免预览内导航）
-        func webView(_ webView: WKWebView,
-                     decidePolicyFor navigationAction: WKNavigationAction,
-                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
             guard navigationAction.navigationType == .linkActivated,
                   let url = navigationAction.request.url else {
                 decisionHandler(.allow)
                 return
             }
-            if url.fragment != nil, url.scheme == nil || url.scheme == "about" {
-                decisionHandler(.allow) // 同页锚点跳转
+            if url.fragment != nil && (url.scheme == nil || url.scheme == "about") {
+                decisionHandler(.allow)
                 return
             }
-            if url.scheme == "http" || url.scheme == "https" {
+            if let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" || scheme == "mailto" {
                 NSWorkspace.shared.open(url)
             }
             decisionHandler(.cancel)
         }
-    }
-
-    /// 从 bundle 读取 highlight.js 源码（Sources/MDmaker/Resources/highlight.min.js）。
-    /// SwiftPM 打包后资源位于 MDmaker_MDmaker.bundle，由 Bundle.module 访问。
-    private static func highlightScript() -> String? {
-        let url = Bundle.module.url(forResource: "highlight.min", withExtension: "js")
-            ?? Bundle.main.url(forResource: "highlight.min", withExtension: "js")
-        guard let url else { return nil }
-        return try? String(contentsOf: url, encoding: .utf8)
     }
 }

@@ -3,243 +3,460 @@ import AppKit
 
 struct EditorView: View {
     @EnvironmentObject var editorState: EditorState
-    /// 编辑器滚动比例（0~1），写入后由 ContentView 传给预览做同步
     @Binding var scrollRatio: CGFloat
-    /// 光标行列（状态栏显示）
-    @State private var cursorLine: Int = 1
-    @State private var cursorColumn: Int = 1
+    @Binding var cursorLine: Int
+    @Binding var cursorColumn: Int
 
     var body: some View {
-        VStack(spacing: 0) {
-            toolbar
-            Divider()
-
-            // 编辑器主体
-            if editorState.selectedFileURL != nil {
-                VStack(spacing: 0) {
-                    MarkdownTextEditor(
-                        text: Binding(
-                            get: { editorState.editorContent },
-                            set: { newValue in
-                                if newValue != editorState.editorContent {
-                                    editorState.editorContent = newValue
-                                    editorState.isModified = true
-                                }
-                            }
-                        ),
-                        contentID: editorState.selectedFileURL?.path ?? "",
-                        loadGeneration: editorState.loadGeneration,
-                        onScroll: { ratio in scrollRatio = ratio },
-                        onCursorChange: { line, column in
-                            cursorLine = line
-                            cursorColumn = column
-                        }
-                    )
-
-                    Divider()
-
-                    // 底部状态栏：字数 / 光标位置 / 自动保存状态
-                    HStack(spacing: 14) {
-                        Text("\(editorState.characterCount) 字符 · \(editorState.lineCount) 行")
-                        Text("第 \(cursorLine) 行，第 \(cursorColumn) 列")
-                        Spacer()
-                        if editorState.autoSaveEnabled {
-                            Label(
-                                editorState.isModified ? "即将自动保存…" : "已自动保存",
-                                systemImage: editorState.isModified ? "circle.dotted" : "checkmark.circle"
-                            )
-                            .foregroundStyle(editorState.isModified ? Color.secondary : Color.green)
-                        } else if editorState.isModified {
-                            Label("未保存", systemImage: "pencil.tip.crop.circle.badge.exclamationmark")
-                                .foregroundStyle(Color.orange)
-                        }
-                    }
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 4)
-                }
-            } else {
-                emptyState
-            }
-        }
-    }
-
-    // MARK: - 工具栏
-
-    private var toolbar: some View {
-        HStack(spacing: 12) {
-            Button(action: {
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    editorState.showSidebar.toggle()
-                }
-            }) {
-                Image(systemName: "sidebar.leading")
-                    .font(.system(size: 14))
-            }
-            .buttonStyle(.borderless)
-            .help("切换侧边栏 (⌘\\)")
-
-            if editorState.rootFolderURL != nil || editorState.selectedFileURL != nil {
-                Button(action: { editorState.createFile() }) {
-                    Image(systemName: "doc.badge.plus")
-                        .font(.system(size: 14))
-                }
-                .buttonStyle(.borderless)
-                .help("新建文件 (⌘⇧N)")
-            }
-
-            if let fileName = editorState.selectedFileURL?.lastPathComponent {
-                Text(fileName)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(.primary)
-                    .lineLimit(1)
-
-                if editorState.isModified {
-                    Circle()
-                        .fill(Color.orange)
-                        .frame(width: 6, height: 6)
-                        .help("有未保存的修改")
-                }
-            } else {
-                Text("未选择文件")
-                    .font(.system(size: 13))
-                    .foregroundColor(.secondary)
-            }
-
-            Spacer()
-
-            Button(action: {
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    editorState.showPreview.toggle()
-                }
-            }) {
-                Image(systemName: editorState.showPreview ? "eye.fill" : "eye")
-                    .font(.system(size: 14))
-            }
-            .buttonStyle(.borderless)
-            .help("切换预览 (⌘⇧P)")
-
-            Button(action: {
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    editorState.previewOnlyMode.toggle()
-                    if editorState.previewOnlyMode && !editorState.showPreview {
-                        editorState.showPreview = true
+        MarkdownTextEditor(
+            text: Binding(
+                get: { editorState.editorContent },
+                set: { newValue in
+                    if newValue != editorState.editorContent {
+                        editorState.editorContent = newValue
+                        editorState.isModified = true
                     }
                 }
-            }) {
-                Image(systemName: editorState.previewOnlyMode ? "rectangle.expand.vertical" : "rectangle.split.2x1")
-                    .font(.system(size: 14))
+            ),
+            contentID: editorState.selectedFileURL?.path ?? "",
+            sourceFileURL: editorState.selectedFileURL,
+            loadGeneration: editorState.loadGeneration,
+            fontSizePt: editorState.editorFontSizePt,
+            jumpLine: editorState.editorJumpLine,
+            jumpToken: editorState.editorJumpToken,
+            onScroll: { ratio in scrollRatio = ratio },
+            onCursorChange: { line, column in
+                cursorLine = line
+                cursorColumn = column
+            },
+            onPasteError: { msg in
+                editorState.showError(message: msg)
             }
-            .buttonStyle(.borderless)
-            .help("仅预览模式 (⌘⌥P)")
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-    }
-
-    // MARK: - 空状态
-
-    private var emptyState: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "doc.text")
-                .font(.system(size: 48))
-                .foregroundColor(.secondary.opacity(0.5))
-
-            Text("打开文件夹开始编辑")
-                .font(.system(size: 15))
-                .foregroundColor(.secondary)
-
-            HStack(spacing: 12) {
-                Button("打开文件夹...") {
-                    editorState.openFolder()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-
-                if editorState.rootFolderURL != nil {
-                    Button("新建文件") {
-                        editorState.createFile()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
     }
 }
 
-// MARK: - 支持 Tab 缩进 / 列表续行 / 格式化快捷键的 Markdown 编辑器
+// MARK: - 纯逻辑辅助（独立无状态，便于单元测试精准覆盖）
 
-/// 包装 NSTextView：
-/// - Tab 插入缩进、Shift+Tab 回退缩进
-/// - 回车自动续写列表（含有序/任务列表），空列表项回车退出列表
-/// - ⌘B 加粗 / ⌘I 斜体 / ⌘K 链接
-/// - 背景与文字使用系统动态语义色，跟随深浅色模式即时切换
-/// - contentID 变化（切换文件）时清空 undo 栈并重置光标，防止跨文件 undo 污染
+enum EditorTextLogic {
+    struct WrapResult: Equatable {
+        let replacementRange: NSRange
+        let replacementText: String
+        let newSelectedRange: NSRange
+    }
+
+    enum NewlineDisposition: Equatable {
+        /// 普通换行（如处于围栏代码块内或非列表行）
+        case standard
+        /// 替换指定范围且不插入换行（用于空列表项退出列表或回退一级缩进）
+        case replaceWithoutNewline(range: NSRange, replacement: String)
+        /// 插入换行并在新行自动补全下一列表项前缀
+        case continueList(nextPrefix: String)
+    }
+
+    /// 判断文档前缀（从文件头到当前行首）是否处于未闭合的围栏代码块内
+    static func isInsideCodeFence(_ textBeforeLine: String) -> Bool {
+        var activeFence: MarkdownParser.FenceState?
+        for line in textBeforeLine.components(separatedBy: "\n") {
+            var idx = line.startIndex
+            while idx < line.endIndex && (line[idx] == " " || line[idx] == "\t" || line[idx] == ">") {
+                idx = line.index(after: idx)
+            }
+            let unquoted = String(line[idx...])
+            _ = MarkdownParser.updateFenceState(&activeFence, withLine: unquoted)
+        }
+        return activeFence != nil
+    }
+
+    /// 计算对称标记（`**`、`*`、`~~`、`` ` ``）的包裹或取消包裹结果。
+    /// 修复连按两次 ⌘B / ⌘I 无法取消反而叠加星号的 Bug，并正确处理 `***bold+italic***` 组合态。
+    static func computeToggleWrap(in text: String, selectedRange range: NSRange, marker: String) -> WrapResult {
+        let nsText = text as NSString
+        let mLen = (marker as NSString).length
+
+        // 针对 `*` 与 `**` 做星号代数精确判定，避免 `**bold**` 按 ⌘I 时误拆成 `*bold*`
+        if marker == "*" || marker == "**" {
+            let needStars = marker.count // 1 或 2
+
+            // 1. 无选区：若光标恰位于空标记对中间（如 `**|**`），再按一次直接清除空标记对
+            if range.length == 0 {
+                let leftStars = countAdjacentStars(in: nsText, before: range.location)
+                let rightStars = countAdjacentStars(in: nsText, from: range.location)
+                let pairStars = min(leftStars, rightStars)
+                let hasTarget = (needStars == 1) ? (pairStars == 1 || pairStars >= 3) : (pairStars >= 2)
+                if hasTarget {
+                    let removeRange = NSRange(location: range.location - needStars, length: needStars * 2)
+                    return WrapResult(
+                        replacementRange: removeRange,
+                        replacementText: "",
+                        newSelectedRange: NSRange(location: removeRange.location, length: 0)
+                    )
+                }
+                return WrapResult(
+                    replacementRange: range,
+                    replacementText: marker + marker,
+                    newSelectedRange: NSRange(location: range.location + mLen, length: 0)
+                )
+            }
+
+            // 2. 有选区：先检查选区外侧紧邻的星号对（覆盖连按两次 ⌘B / ⌘I 的主流路径）
+            let outerLeft = countAdjacentStars(in: nsText, before: range.location)
+            let outerRight = countAdjacentStars(in: nsText, from: range.location + range.length)
+            let outerPairs = min(outerLeft, outerRight)
+            let outerHasTarget = (needStars == 1) ? (outerPairs == 1 || outerPairs >= 3) : (outerPairs >= 2)
+            if outerHasTarget {
+                let expanded = NSRange(location: range.location - needStars, length: range.length + needStars * 2)
+                let innerText = nsText.substring(with: range)
+                return WrapResult(
+                    replacementRange: expanded,
+                    replacementText: innerText,
+                    newSelectedRange: NSRange(location: expanded.location, length: range.length)
+                )
+            }
+
+            // 3. 再检查选区内部首尾是否已包含目标星号对（覆盖用户连同星号一起选中的路径）
+            let selected = nsText.substring(with: range)
+            let nsSel = selected as NSString
+            let innerLeft = countAdjacentStars(in: nsSel, from: 0)
+            let innerRight = countAdjacentStars(in: nsSel, before: nsSel.length)
+            if innerLeft + innerRight <= nsSel.length {
+                let innerPairs = min(innerLeft, innerRight)
+                let innerHasTarget = (needStars == 1) ? (innerPairs == 1 || innerPairs >= 3) : (innerPairs >= 2)
+                if innerHasTarget && range.length >= needStars * 2 {
+                    let strippedRange = NSRange(location: needStars, length: range.length - needStars * 2)
+                    let stripped = nsSel.substring(with: strippedRange)
+                    return WrapResult(
+                        replacementRange: range,
+                        replacementText: stripped,
+                        newSelectedRange: NSRange(location: range.location, length: strippedRange.length)
+                    )
+                }
+            }
+
+            // 4. 尚未包裹：执行包裹并将选区保持在内部正文上
+            let wrapped = marker + selected + marker
+            return WrapResult(
+                replacementRange: range,
+                replacementText: wrapped,
+                newSelectedRange: NSRange(location: range.location + mLen, length: range.length)
+            )
+        }
+
+        // 通用对称标记（如 `~~`、`` ` ``）
+        if range.length == 0 {
+            if range.location >= mLen && range.location + mLen <= nsText.length {
+                let left = nsText.substring(with: NSRange(location: range.location - mLen, length: mLen))
+                let right = nsText.substring(with: NSRange(location: range.location, length: mLen))
+                if left == marker && right == marker {
+                    let removeRange = NSRange(location: range.location - mLen, length: mLen * 2)
+                    return WrapResult(
+                        replacementRange: removeRange,
+                        replacementText: "",
+                        newSelectedRange: NSRange(location: removeRange.location, length: 0)
+                    )
+                }
+            }
+            return WrapResult(
+                replacementRange: range,
+                replacementText: marker + marker,
+                newSelectedRange: NSRange(location: range.location + mLen, length: 0)
+            )
+        }
+
+        // 外侧已包裹 -> 取消包裹
+        if range.location >= mLen && range.location + range.length + mLen <= nsText.length {
+            let left = nsText.substring(with: NSRange(location: range.location - mLen, length: mLen))
+            let right = nsText.substring(with: NSRange(location: range.location + range.length, length: mLen))
+            if left == marker && right == marker {
+                let expanded = NSRange(location: range.location - mLen, length: range.length + mLen * 2)
+                let inner = nsText.substring(with: range)
+                return WrapResult(
+                    replacementRange: expanded,
+                    replacementText: inner,
+                    newSelectedRange: NSRange(location: expanded.location, length: range.length)
+                )
+            }
+        }
+
+        // 内侧已包裹 -> 取消包裹
+        if range.length >= mLen * 2 {
+            let head = nsText.substring(with: NSRange(location: range.location, length: mLen))
+            let tail = nsText.substring(with: NSRange(location: range.location + range.length - mLen, length: mLen))
+            if head == marker && tail == marker {
+                let innerRange = NSRange(location: range.location + mLen, length: range.length - mLen * 2)
+                let inner = nsText.substring(with: innerRange)
+                return WrapResult(
+                    replacementRange: range,
+                    replacementText: inner,
+                    newSelectedRange: NSRange(location: range.location, length: innerRange.length)
+                )
+            }
+        }
+
+        let selected = nsText.substring(with: range)
+        return WrapResult(
+            replacementRange: range,
+            replacementText: marker + selected + marker,
+            newSelectedRange: NSRange(location: range.location + mLen, length: range.length)
+        )
+    }
+
+    private static func countAdjacentStars(in text: NSString, before index: Int) -> Int {
+        var count = 0
+        var i = index - 1
+        while i >= 0 && text.character(at: i) == 0x2A { // '*'
+            count += 1
+            i -= 1
+        }
+        return count
+    }
+
+    private static func countAdjacentStars(in text: NSString, from index: Int) -> Int {
+        var count = 0
+        var i = index
+        while i < text.length && text.character(at: i) == 0x2A { // '*'
+            count += 1
+            i += 1
+        }
+        return count
+    }
+
+    // MARK: - 列表回车续行与退出计算
+
+    private struct ListMatch {
+        enum Kind {
+            case bullet(marker: String)
+            case ordered(number: Int, delimiter: String)
+            case taskBullet(marker: String)
+            case taskOrdered(number: Int, delimiter: String)
+        }
+        let indent: String
+        /// 光标前属于列表引导符本身的完整切片长度（含尾随空格）
+        let fullPrefixLength: Int
+        let kind: Kind
+    }
+
+    private static let taskPrefixRegex = try! NSRegularExpression(
+        pattern: "^(\\s*)(([-*+])|(\\d+)([.)]))(\\s+)(\\[ ?\\]|\\[[xX]\\])(\\s+|$)"
+    )
+    private static let listPrefixRegex = try! NSRegularExpression(
+        pattern: "^(\\s*)(([-*+])|(\\d+)([.)]))(\\s+)"
+    )
+
+    static func computeNewlineDisposition(in fullText: String, selectedRange range: NSRange) -> NewlineDisposition {
+        guard range.length == 0 else { return .standard }
+        let nsText = fullText as NSString
+        guard range.location <= nsText.length else { return .standard }
+
+        let lineRange = nsText.lineRange(for: NSRange(location: range.location, length: 0))
+        // 关键修复：传入第 0 行至当前行首之前的全文文本检测围栏代码块，而非当前行片段
+        if lineRange.location > 0 {
+            let textBeforeCurrentLine = nsText.substring(with: NSRange(location: 0, length: lineRange.location - 1))
+            if isInsideCodeFence(textBeforeCurrentLine) {
+                return .standard
+            }
+        }
+
+        let beforeCursor = nsText.substring(with: NSRange(location: lineRange.location, length: range.location - lineRange.location))
+        guard let match = parseListPrefix(of: beforeCursor) else {
+            return .standard
+        }
+
+        // 获取光标到本行行尾（不含换行符）的剩余文本
+        var lineEndNoNewline = lineRange.location + lineRange.length
+        while lineEndNoNewline > range.location {
+            let ch = nsText.character(at: lineEndNoNewline - 1)
+            if ch == 0x0A || ch == 0x0D { lineEndNoNewline -= 1 } else { break }
+        }
+        let afterCursor = nsText.substring(with: NSRange(location: range.location, length: lineEndNoNewline - range.location))
+
+        // 判断是否为空列表项（光标前只有列表前缀，且光标后也无内容）
+        let beforeLen = (beforeCursor as NSString).length
+        let isItemEmpty = (beforeLen == match.fullPrefixLength)
+            && afterCursor.trimmingCharacters(in: .whitespaces).isEmpty
+
+        if isItemEmpty {
+            let fullItemRange = NSRange(location: lineRange.location, length: lineEndNoNewline - lineRange.location)
+            // 若是嵌套缩进列表项，回车先退一级缩进；顶格列表项则直接清空列表符留在当前行（不再多插一行空行！）
+            if !match.indent.isEmpty {
+                let unindented: String
+                if match.indent.hasPrefix("    ") {
+                    unindented = String(match.indent.dropFirst(4))
+                } else if match.indent.hasPrefix("\t") {
+                    unindented = String(match.indent.dropFirst())
+                } else {
+                    unindented = ""
+                }
+                let markerText = nextMarkerString(for: match.kind, incrementOrdered: false)
+                return .replaceWithoutNewline(range: fullItemRange, replacement: "\(unindented)\(markerText) ")
+            } else {
+                return .replaceWithoutNewline(range: fullItemRange, replacement: "")
+            }
+        }
+
+        let nextMarker = nextMarkerString(for: match.kind, incrementOrdered: true)
+        return .continueList(nextPrefix: "\(match.indent)\(nextMarker) ")
+    }
+
+    private static func nextMarkerString(for kind: ListMatch.Kind, incrementOrdered: Bool) -> String {
+        switch kind {
+        case .bullet(let marker):
+            return marker
+        case .ordered(let num, let delim):
+            return "\(incrementOrdered ? num + 1 : num)\(delim)"
+        case .taskBullet(let marker):
+            return "\(marker) [ ]"
+        case .taskOrdered(let num, let delim):
+            return "\(incrementOrdered ? num + 1 : num)\(delim) [ ]"
+        }
+    }
+
+    private static func parseListPrefix(of text: String) -> ListMatch? {
+        let nsText = text as NSString
+        func group(_ m: NSTextCheckingResult, _ i: Int) -> String {
+            m.range(at: i).location == NSNotFound ? "" : nsText.substring(with: m.range(at: i))
+        }
+        let fullRange = NSRange(location: 0, length: nsText.length)
+
+        if let m = taskPrefixRegex.firstMatch(in: text, range: fullRange) {
+            let indent = group(m, 1)
+            let kind: ListMatch.Kind
+            if m.range(at: 4).location != NSNotFound {
+                let number = Int(group(m, 4)) ?? 1
+                kind = .taskOrdered(number: number, delimiter: group(m, 5))
+            } else {
+                kind = .taskBullet(marker: group(m, 3))
+            }
+            return ListMatch(indent: indent, fullPrefixLength: m.range.length, kind: kind)
+        }
+
+        guard let m = listPrefixRegex.firstMatch(in: text, range: fullRange) else {
+            return nil
+        }
+        let indent = group(m, 1)
+        let kind: ListMatch.Kind
+        if m.range(at: 4).location != NSNotFound {
+            let number = Int(group(m, 4)) ?? 1
+            kind = .ordered(number: number, delimiter: group(m, 5))
+        } else {
+            kind = .bullet(marker: group(m, 3))
+        }
+        return ListMatch(indent: indent, fullPrefixLength: m.range.length, kind: kind)
+    }
+}
+
+// MARK: - NSViewRepresentable 包装器
+
 struct MarkdownTextEditor: NSViewRepresentable {
     @Binding var text: String
-    /// 当前文件标识，用于识别文件切换
     let contentID: String
-    /// 文件加载代数：外部重载等场景下递增，驱动编辑器清 undo 栈
+    var sourceFileURL: URL?
     var loadGeneration: Int = 0
-    /// 编辑器滚动比例回调（滚动同步到预览）
-    var onScroll: ((CGFloat) -> Void)? = nil
-    /// 光标行列变化回调
-    var onCursorChange: ((Int, Int) -> Void)? = nil
+    var fontSizePt: CGFloat = 14
+    var jumpLine: Int?
+    var jumpToken: Int = 0
+    var onScroll: ((CGFloat) -> Void)?
+    var onCursorChange: ((Int, Int) -> Void)?
+    var onPasteError: ((String) -> Void)?
 
     func makeNSView(context: Context) -> NSScrollView {
-        let textView = EditorTextView()
         let scrollView = NSScrollView()
-        scrollView.documentView = textView
         scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
         scrollView.scrollerStyle = .overlay
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = .textBackgroundColor
+
+        let contentSize = scrollView.contentSize
+        let textView = EditorTextView(frame: NSRect(origin: .zero, size: contentSize))
+        configure(textView: textView, contentWidth: contentSize.width, context: context)
+        scrollView.documentView = textView
+
         scrollView.contentView.postsBoundsChangedNotifications = true
-        // 监听滚动，向预览同步
         NotificationCenter.default.addObserver(
             context.coordinator,
             selector: #selector(Coordinator.scrollViewDidScroll(_:)),
             name: NSView.boundsDidChangeNotification,
             object: scrollView.contentView
         )
-        configure(textView: textView, context: context)
-        // 有文档时聚焦编辑器，打开即可直接输入
-        DispatchQueue.main.async { [weak textView] in
-            guard let textView, textView.window != nil else { return }
-            textView.window?.makeFirstResponder(textView)
-        }
         return scrollView
     }
 
-    private func configure(textView: EditorTextView, context: Context) {
+    private func configure(textView: EditorTextView, contentWidth: CGFloat, context: Context) {
         textView.delegate = context.coordinator
-        textView.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+        textView.sourceFileURL = sourceFileURL
+        textView.onPasteError = onPasteError
+
+        // 标准可伸缩容器配置，确保随窗口宽度自然折行且点击底部空白可聚焦
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.containerSize = NSSize(width: max(contentWidth, 100), height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainerInset = NSSize(width: 24, height: 20)
+
+        // 启用系统顶部内嵌查找/替换条（⌘F）
+        textView.usesFindBar = true
+        textView.isIncrementalSearchingEnabled = true
+
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
         textView.isContinuousSpellCheckingEnabled = false
         textView.allowsUndo = true
         textView.isRichText = false
-        // 深浅色跟随：全部使用动态语义色，系统切换外观时 AppKit 自动重绘
+
         textView.drawsBackground = true
         textView.backgroundColor = .textBackgroundColor
         textView.textColor = .labelColor
         textView.insertionPointColor = .controlTextColor
         textView.selectedTextAttributes = [.backgroundColor: NSColor.selectedTextBackgroundColor]
+
+        applyTypography(to: textView, fontSize: fontSizePt)
         textView.string = text
-        context.coordinator.lastContentID = contentID
+        context.coordinator.lastContentID = "\(contentID)#\(loadGeneration)"
+        context.coordinator.lastFontSize = fontSizePt
+    }
+
+    private func applyTypography(to textView: EditorTextView, fontSize: CGFloat) {
+        let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 4.5
+        textView.font = font
+        textView.defaultParagraphStyle = paragraph
+        textView.typingAttributes = [
+            .font: font,
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: paragraph
+        ]
+        if let storage = textView.textStorage, storage.length > 0 {
+            storage.addAttributes(
+                [.font: font, .paragraphStyle: paragraph],
+                range: NSRange(location: 0, length: storage.length)
+            )
+        }
     }
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         guard let textView = nsView.documentView as? EditorTextView else { return }
+        textView.sourceFileURL = sourceFileURL
+        textView.onPasteError = onPasteError
 
-        // 切换了文件/重新加载（loadGeneration 递增）：整体替换，清空 undo 栈，光标回开头，滚动回顶部
+        // 1. 字号缩放联动
+        if abs(context.coordinator.lastFontSize - fontSizePt) > 0.05 {
+            context.coordinator.lastFontSize = fontSizePt
+            applyTypography(to: textView, fontSize: fontSizePt)
+        }
+
+        // 2. 切换文件或外部重载：重置文本、undo 栈与滚动位置
         let identity = "\(contentID)#\(loadGeneration)"
         if context.coordinator.lastContentID != identity {
             context.coordinator.lastContentID = identity
             textView.string = text
+            applyTypography(to: textView, fontSize: fontSizePt)
             textView.undoManager?.removeAllActions()
             textView.setSelectedRange(NSRange(location: 0, length: 0))
             textView.suppressScrollEvent = true
@@ -247,25 +464,55 @@ struct MarkdownTextEditor: NSViewRepresentable {
             return
         }
 
-        // 输入法组字中不做外部同步，避免打断拼音
-        guard !textView.hasMarkedText() else { return }
-
-        if textView.string != text {
+        // 3. 外部同步（例如在预览中点击任务 checkbox 修改了 editorContent）
+        if !textView.hasMarkedText() && textView.string != text {
             let selectedRange = textView.selectedRange()
             let scrollOrigin = textView.enclosingScrollView?.contentView.bounds.origin ?? .zero
             textView.string = text
-            if selectedRange.location <= (text as NSString).length {
-                textView.setSelectedRange(selectedRange)
-            }
+            applyTypography(to: textView, fontSize: fontSizePt)
+            let safeLen = (text as NSString).length
+            let clampedLoc = min(selectedRange.location, safeLen)
+            let clampedLen = min(selectedRange.length, safeLen - clampedLoc)
+            textView.setSelectedRange(NSRange(location: clampedLoc, length: clampedLen))
+            textView.suppressScrollEvent = true
             textView.scroll(scrollOrigin)
         }
+
+        // 4. TOC 或双击预览跳转指定行
+        if context.coordinator.lastJumpToken != jumpToken {
+            context.coordinator.lastJumpToken = jumpToken
+            if let line = jumpLine, line > 0 {
+                scrollToLine(line, in: textView)
+            }
+        }
+    }
+
+    private func scrollToLine(_ targetLine: Int, in textView: EditorTextView) {
+        let nsText = textView.string as NSString
+        var currentLine = 1
+        var index = 0
+        while index < nsText.length && currentLine < targetLine {
+            let ch = nsText.character(at: index)
+            if ch == 0x0A {
+                currentLine += 1
+            } else if ch == 0x0D {
+                if index + 1 < nsText.length && nsText.character(at: index + 1) == 0x0A {
+                    index += 1
+                }
+                currentLine += 1
+            }
+            index += 1
+        }
+        let safeLoc = min(index, nsText.length)
+        let lineRange = nsText.lineRange(for: NSRange(location: safeLoc, length: 0))
+        textView.setSelectedRange(NSRange(location: lineRange.location, length: 0))
+        textView.scrollRangeToVisible(lineRange)
     }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
 
-    /// 视图销毁时移除滚动通知观察，明确所有权
     static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
         NotificationCenter.default.removeObserver(coordinator)
     }
@@ -273,7 +520,8 @@ struct MarkdownTextEditor: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: MarkdownTextEditor
         var lastContentID: String = ""
-        /// 滚动同步节流
+        var lastFontSize: CGFloat = 14
+        var lastJumpToken: Int = 0
         private var lastScrollSent: Date = .distantPast
 
         init(parent: MarkdownTextEditor) {
@@ -294,14 +542,12 @@ struct MarkdownTextEditor: NSViewRepresentable {
         @objc func scrollViewDidScroll(_ notification: Notification) {
             guard let clipView = notification.object as? NSClipView,
                   let textView = clipView.documentView as? EditorTextView else { return }
-            // 程序化滚动（切换文件）的下一次通知直接吞掉并复位
             if textView.suppressScrollEvent {
                 textView.suppressScrollEvent = false
                 return
             }
-            // 节流 80ms
             let now = Date()
-            guard now.timeIntervalSince(lastScrollSent) > 0.08 else { return }
+            guard now.timeIntervalSince(lastScrollSent) > 0.06 else { return }
             lastScrollSent = now
 
             let visible = clipView.bounds
@@ -311,7 +557,6 @@ struct MarkdownTextEditor: NSViewRepresentable {
             parent.onScroll?(ratio)
         }
 
-        /// 光标所在行列（1-based）。手动扫描换行计数，避免大文档全前缀拷贝
         private static func cursorPosition(in textView: NSTextView) -> (Int, Int) {
             let nsText = textView.string as NSString
             let location = textView.selectedRange().location
@@ -320,7 +565,6 @@ struct MarkdownTextEditor: NSViewRepresentable {
             var line = 1
             var i = 0
             while i < lineRange.location {
-                // 仅统计选中位置之前出现的换行符（支持 CRLF：\r\n 记一次）
                 let ch = nsText.character(at: i)
                 if ch == 0x0A {
                     line += 1
@@ -338,22 +582,69 @@ struct MarkdownTextEditor: NSViewRepresentable {
     }
 }
 
-// MARK: - 增强型 NSTextView
+// MARK: - 增强型 NSTextView（支持智能格式化、列表续行、粘贴截图自动存盘）
 
 final class EditorTextView: NSTextView {
-    /// 程序化滚动时吞掉下一次 bounds 变化通知（同步发出，标志须在 scroll 前置位）
     var suppressScrollEvent = false
+    var sourceFileURL: URL?
+    var onPasteError: ((String) -> Void)?
 
-    // MARK: 菜单可达的格式化入口（菜单项经 first responder 调用）
+    // MARK: 菜单可达的格式化动作
 
-    @objc func toggleBold() { toggleWrap("**") }
-    @objc func toggleItalic() { toggleWrap("*") }
+    @objc func toggleBold() { applyWrap("**") }
+    @objc func toggleItalic() { applyWrap("*") }
+    @objc func toggleStrikethrough() { applyWrap("~~") }
+    @objc func toggleInlineCode() { applyWrap("`") }
     @objc func insertLinkFromMenu() { insertLink() }
 
-    // MARK: Tab 缩进
+    // MARK: 粘贴截图自动落盘至 assets/
+
+    override func paste(_ sender: Any?) {
+        let pb = NSPasteboard.general
+        // 若剪贴板含有普通文本字符串，优先执行常规纯文本粘贴
+        if let str = pb.string(forType: .string), !str.isEmpty {
+            insertText(str, replacementRange: selectedRange())
+            return
+        }
+
+        // 若剪贴板是截图/图片数据（PNG 或 TIFF），自动保存到同目录 assets/ 并插入相对路径语法
+        if let pngData = extractImagePNGData(from: pb) {
+            guard let docURL = sourceFileURL else {
+                onPasteError?("请先保存当前文档后再粘贴图片。")
+                return
+            }
+            do {
+                let relPath = try FileService.shared.savePastedImage(pngData, fileExtension: "png", alongside: docURL)
+                let range = selectedRange()
+                let snippet = "![](\(relPath))"
+                insertText(snippet, replacementRange: range)
+                // 光标定位进 `[]` 便于直接补写 alt 描述
+                setSelectedRange(NSRange(location: range.location + 2, length: 0))
+                return
+            } catch {
+                onPasteError?("保存粘贴图片失败：\(error.localizedDescription)")
+                return
+            }
+        }
+
+        super.paste(sender)
+    }
+
+    private func extractImagePNGData(from pasteboard: NSPasteboard) -> Data? {
+        if let data = pasteboard.data(forType: .png), !data.isEmpty {
+            return data
+        }
+        if let tiff = pasteboard.data(forType: .tiff),
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            return png
+        }
+        return nil
+    }
+
+    // MARK: Tab / Shift+Tab 缩进
 
     override func insertTab(_ sender: Any?) {
-        // 选区跨行时整块缩进（以选区文本是否含换行为准，避免选区恰含行尾换行时的误判）
         let range = selectedRange()
         let nsText = string as NSString
         if range.length > 0,
@@ -368,7 +659,6 @@ final class EditorTextView: NSTextView {
     override func insertBacktab(_ sender: Any?) {
         let range = selectedRange()
         let nsText = string as NSString
-        // 多行选区：整块回退缩进
         if range.length > 0,
            range.location + range.length <= nsText.length,
            nsText.substring(with: range).contains("\n") {
@@ -378,232 +668,152 @@ final class EditorTextView: NSTextView {
         unindentSingleLine(location: range.location)
     }
 
-    /// 单行回退缩进：光标在缩进内删除前导空格；在行首时回退整行前导缩进
     private func unindentSingleLine(location: Int) {
         let nsText = string as NSString
         let lineRange = nsText.lineRange(for: NSRange(location: location, length: 0))
         guard lineRange.location < nsText.length else { return }
-        // 统计行首空白宽度（最多 4 空格或 1 Tab）
-        var indentWidth = 0
+        var indentChars = 0
+        var indentColumns = 0
         var i = lineRange.location
-        while i < nsText.length, indentWidth < 4 {
+        while i < nsText.length, indentColumns < 4 {
             let ch = nsText.character(at: i)
-            if ch == 0x20 { indentWidth += 1; i += 1 }
-            else if ch == 0x09 { indentWidth = 4; break }
+            if ch == 0x20 { indentChars += 1; indentColumns += 1; i += 1 }
+            else if ch == 0x09 { indentChars += 1; indentColumns = 4; break }
             else { break }
         }
-        guard indentWidth > 0 else { return }
-        // 光标在行首时回退整段行首缩进；否则只回退光标之前的部分
-        let deleteCount = location == lineRange.location
-            ? indentWidth
-            : min(indentWidth, location - lineRange.location)
-        guard deleteCount > 0 else { return }
-        insertText("", replacementRange: NSRange(location: lineRange.location, length: deleteCount))
+        guard indentChars > 0 else { return }
+        insertText("", replacementRange: NSRange(location: lineRange.location, length: indentChars))
     }
 
-    /// 多行块缩进
     private func indentSelectedLines() {
         let nsText = string as NSString
         let range = selectedRange()
         let lineRange = nsText.lineRange(for: range)
-        let lines = nsText.substring(with: lineRange)
-            .components(separatedBy: "\n")
-            .map { $0.isEmpty ? $0 : "    " + $0 }
-            .joined(separator: "\n")
-        insertText(lines, replacementRange: lineRange)
+        let raw = nsText.substring(with: lineRange)
+        let hasTrailingNewline = raw.hasSuffix("\n")
+        var lines = raw.components(separatedBy: "\n")
+        if hasTrailingNewline && lines.last == "" {
+            lines.removeLast()
+        }
+        let replaced = lines.map { $0.isEmpty ? $0 : "    " + $0 }.joined(separator: "\n") + (hasTrailingNewline ? "\n" : "")
+        insertText(replaced, replacementRange: lineRange)
+        setSelectedRange(NSRange(location: lineRange.location, length: (replaced as NSString).length))
     }
 
-    /// 多行块回退缩进
     private func unindentSelectedLines() {
         let nsText = string as NSString
         let range = selectedRange()
         let lineRange = nsText.lineRange(for: range)
-        let lines = nsText.substring(with: lineRange)
-            .components(separatedBy: "\n")
-            .map { line -> String in
-                if line.hasPrefix("    ") { return String(line.dropFirst(4)) }
-                if line.hasPrefix("\t") { return String(line.dropFirst()) }
-                var l = line
-                var count = 0
-                while count < 4 && l.hasPrefix(" ") { l.removeFirst(); count += 1 }
-                return l
-            }
-            .joined(separator: "\n")
-        insertText(lines, replacementRange: lineRange)
+        let raw = nsText.substring(with: lineRange)
+        let hasTrailingNewline = raw.hasSuffix("\n")
+        var lines = raw.components(separatedBy: "\n")
+        if hasTrailingNewline && lines.last == "" {
+            lines.removeLast()
+        }
+        let replaced = lines.map { line -> String in
+            if line.hasPrefix("    ") { return String(line.dropFirst(4)) }
+            if line.hasPrefix("\t") { return String(line.dropFirst()) }
+            var l = line
+            var count = 0
+            while count < 4 && l.hasPrefix(" ") { l.removeFirst(); count += 1 }
+            return l
+        }.joined(separator: "\n") + (hasTrailingNewline ? "\n" : "")
+        insertText(replaced, replacementRange: lineRange)
+        setSelectedRange(NSRange(location: lineRange.location, length: (replaced as NSString).length))
     }
 
-    // MARK: 回车自动列表续行
+    // MARK: 回车自动列表续行（修复代码块隔离、有序任务递增与空列表退出多空行问题）
 
     override func insertNewline(_ sender: Any?) {
-        let range = selectedRange()
-        let nsText = string as NSString
-        let lineRange = nsText.lineRange(for: NSRange(location: range.location, length: 0))
-        let textBeforeCursor = nsText.substring(with: NSRange(location: lineRange.location, length: range.location - lineRange.location))
-
-        guard let before = Self.listPrefix(of: textBeforeCursor),
-              !Self.isInsideCodeFence(textBeforeCursor) else {
+        let disposition = EditorTextLogic.computeNewlineDisposition(in: string, selectedRange: selectedRange())
+        switch disposition {
+        case .standard:
             super.insertNewline(sender)
-            return
-        }
 
-        // 空列表项：回车退出列表，清除前缀
-        if textBeforeCursor.trimmingCharacters(in: .whitespaces)
-            == before.marker.trimmingCharacters(in: .whitespaces) {
-            let prefixLength = (textBeforeCursor as NSString).length
-            if prefixLength > 0 {
-                insertText("", replacementRange: NSRange(location: range.location - prefixLength, length: prefixLength))
-            }
+        case .replaceWithoutNewline(let targetRange, let replacement):
+            insertText(replacement, replacementRange: targetRange)
+
+        case .continueList(let nextPrefix):
+            undoManager?.beginUndoGrouping()
             super.insertNewline(sender)
-            return
+            insertText(nextPrefix, replacementRange: selectedRange())
+            undoManager?.endUndoGrouping()
         }
-
-        // 续写：换行 + 下一项前缀（合并为一个 undo 单元）
-        let nextMarker: String
-        switch before.kind {
-        case .ordered(let number, let delimiter):
-            nextMarker = "\(number + 1)\(delimiter)"
-        case .task(let listMarker):
-            nextMarker = "\(listMarker) [ ]"
-        case .bullet:
-            nextMarker = before.marker
-        }
-        undoManager?.beginUndoGrouping()
-        super.insertNewline(sender)
-        insertText("\(before.indent)\(nextMarker) ", replacementRange: selectedRange())
-        undoManager?.endUndoGrouping()
     }
 
-    /// 光标前文本中未闭合的 ``` 围栏数为奇数时视为处于代码块内，不续写列表
-    private static func isInsideCodeFence(_ text: String) -> Bool {
-        guard let regex = try? NSRegularExpression(pattern: "^\\s*(```|~~~)", options: [.anchorsMatchLines]) else {
-            return false
-        }
-        let nsText = text as NSString
-        let fences = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
-        return fences.count % 2 == 1
-    }
-
-    // MARK: ⌘B / ⌘I / ⌘K 格式化
+    // MARK: 格式化快捷键拦截
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        // 仅当编辑器持有键盘焦点时拦截，避免焦点在文件树等处时 ⌘B/⌘I/⌘K 偷改文档；
-        // 输入法组字中不拦截，防止打断拼音
         guard event.type == .keyDown,
               window?.firstResponder === self,
               !hasMarkedText(),
-              event.modifierFlags.contains(.command),
-              !event.modifierFlags.contains(.shift),
-              !event.modifierFlags.contains(.option),
-              !event.modifierFlags.contains(.control),
-              let chars = event.charactersIgnoringModifiers, chars.count == 1 else {
+              let chars = event.charactersIgnoringModifiers?.lowercased(),
+              chars.count == 1 else {
             return super.performKeyEquivalent(with: event)
         }
-        switch chars.lowercased() {
-        case "b":
-            toggleWrap("**")
-            return true
-        case "i":
-            toggleWrap("*")
-            return true
-        case "k":
-            insertLink()
-            return true
-        default:
-            return super.performKeyEquivalent(with: event)
-        }
-    }
 
-    /// 切换包裹标记：已包裹则取消，未包裹则包裹；无选区时插入空标记对并定位中间
-    private func toggleWrap(_ marker: String) {
-        let range = selectedRange()
-        let nsText = string as NSString
-        let m = marker as NSString
-
-        // 选区已包含标记 → 取消包裹
-        if range.length >= m.length * 2 {
-            let head = nsText.substring(with: NSRange(location: range.location, length: m.length))
-            let tail = nsText.substring(with: NSRange(location: range.location + range.length - m.length, length: m.length))
-            if head == marker && tail == marker {
-                let inner = NSRange(location: range.location + m.length, length: range.length - m.length * 2)
-                insertText(nsText.substring(with: inner), replacementRange: range)
-                setSelectedRange(inner)
-                return
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command {
+            switch chars {
+            case "b":
+                applyWrap("**")
+                return true
+            case "i":
+                applyWrap("*")
+                return true
+            case "k":
+                insertLink()
+                return true
+            default:
+                break
+            }
+        } else if flags == [.command, .shift] {
+            switch chars {
+            case "x":
+                applyWrap("~~")
+                return true
+            case "c":
+                applyWrap("`")
+                return true
+            default:
+                break
             }
         }
-
-        if range.length == 0 {
-            insertText(marker + marker, replacementRange: range)
-            setSelectedRange(NSRange(location: range.location + m.length, length: 0))
-        } else {
-            let selected = nsText.substring(with: range)
-            insertText(marker + selected + marker, replacementRange: range)
-            setSelectedRange(NSRange(location: range.location + m.length, length: range.length))
-        }
+        return super.performKeyEquivalent(with: event)
     }
 
-    /// ⌘K：选中文本 → [text](url)；无选区 → [text](url) 占位，选中 url 便于直接输入
+    private func applyWrap(_ marker: String) {
+        let res = EditorTextLogic.computeToggleWrap(in: string, selectedRange: selectedRange(), marker: marker)
+        insertText(res.replacementText, replacementRange: res.replacementRange)
+        setSelectedRange(res.newSelectedRange)
+    }
+
     private func insertLink() {
         let range = selectedRange()
         let nsText = string as NSString
+        // 若剪贴板恰为 http(s) 链接且有选中文本，智能填入该 URL
+        let clipURL: String = {
+            if let s = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               (s.hasPrefix("http://") || s.hasPrefix("https://")),
+               !s.contains(" ") && !s.contains("\n") {
+                return s
+            }
+            return "url"
+        }()
+        let urlLen = (clipURL as NSString).length
+
         if range.length == 0 {
-            insertText("[](url)", replacementRange: range)
-            // 选中 url 占位符
-            setSelectedRange(NSRange(location: range.location + 3, length: 3))
+            insertText("[](\(clipURL))", replacementRange: range)
+            if clipURL == "url" {
+                setSelectedRange(NSRange(location: range.location + 1, length: 0))
+            } else {
+                setSelectedRange(NSRange(location: range.location + 1, length: 0))
+            }
         } else {
             let selected = nsText.substring(with: range)
-            let selectedLength = (selected as NSString).length // UTF-16 长度，与 NSTextView 偏移单位一致
-            insertText("[\(selected)](url)", replacementRange: range)
-            setSelectedRange(NSRange(location: range.location + selectedLength + 3, length: 3))
+            let selectedLen = (selected as NSString).length
+            insertText("[\(selected)](\(clipURL))", replacementRange: range)
+            setSelectedRange(NSRange(location: range.location + selectedLen + 3, length: urlLen))
         }
-    }
-
-    // MARK: 列表前缀解析
-
-    private struct ListMatch {
-        enum Kind {
-            case bullet
-            case ordered(number: Int, delimiter: String)
-            /// 任务列表：携带外层列表符（如 "-"、"3."），续行时有序任务编号递增
-            case task(listMarker: String)
-        }
-        let indent: String
-        /// 完整前缀（不含缩进与尾部空格）；任务列表形如 "- [ ]"
-        let marker: String
-        let kind: Kind
-    }
-
-    private static let taskPrefixRegex = try! NSRegularExpression(
-        pattern: "^(\\s*)([-*+]|(\\d+)([.)]))(\\s+)(\\[ ?\\]|\\[[xX]\\])(\\s+|$)"
-    )
-    private static let listPrefixRegex = try! NSRegularExpression(
-        pattern: "^(\\s*)([-*+]|(\\d+)([.)]))(\\s+)"
-    )
-
-    /// 解析光标前的列表前缀。任务列表优先匹配，避免 "- [ ]" 被 bullet 分支截胡
-    private static func listPrefix(of text: String) -> ListMatch? {
-        let nsText = text as NSString
-        func group(_ m: NSTextCheckingResult, _ i: Int) -> String {
-            m.range(at: i).location == NSNotFound ? "" : nsText.substring(with: m.range(at: i))
-        }
-        let fullRange = NSRange(location: 0, length: nsText.length)
-
-        // 任务列表：缩进 + 列表符 + 空格 + [ ]/[x] + 尾随空格或行尾
-        if let m = taskPrefixRegex.firstMatch(in: text, range: fullRange) {
-            let indent = group(m, 1)
-            let listMarker = group(m, 2)
-            let checkbox = group(m, 6)
-            return ListMatch(indent: indent, marker: "\(listMarker) \(checkbox)", kind: .task(listMarker: listMarker))
-        }
-
-        // 普通列表：缩进 + (- | * | + | N. | N)) + 空格
-        guard let m = listPrefixRegex.firstMatch(in: text, range: fullRange) else {
-            return nil
-        }
-        let indent = group(m, 1)
-        if m.range(at: 3).location != NSNotFound {
-            let number = Int(group(m, 3)) ?? 1
-            return ListMatch(indent: indent, marker: group(m, 2), kind: .ordered(number: number, delimiter: group(m, 4)))
-        }
-        return ListMatch(indent: indent, marker: group(m, 2), kind: .bullet)
     }
 }

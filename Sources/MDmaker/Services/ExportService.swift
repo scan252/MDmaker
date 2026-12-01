@@ -1,21 +1,42 @@
 import AppKit
 import WebKit
 
-/// 导出功能：HTML / PDF。
-/// HTML 与 PDF 均先把本地图片内联为 data URI，生成自包含产物；
-/// PDF 由离屏 WKWebView 渲染，以 didFinish + readyState 驱动，避免固定延时的截断风险。
+/// 导出功能：自包含 HTML / 印刷级 PDF。
+/// 修复项：
+/// 1. 每次导出使用独立的 ExportSession 实例自持有生命周期，消除单例并发覆盖导致的内存泄漏与回调丢失；
+/// 2. 导出 HTML 与 PDF 均注入 highlight.js 预渲染代码语法高亮（导出 HTML 提取静态着色 DOM，无需内联脚本即可离线呈现高亮）；
+/// 3. 导出 PDF 强制使用浅色 Aqua 外观与打印换行样式，解决系统深色模式下导出黑底 PDF 与长代码截断问题。
 enum ExportService {
+    private static let maxPDFHeightPx: CGFloat = 19200
+    private static let a4WidthPx: CGFloat = 794 // A4 @96dpi
+
     // MARK: - 导出 HTML
 
     static func exportHTML(bodyHTML: String, sourceFileURL: URL?) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.html]
         panel.nameFieldStringValue = (sourceFileURL?.deletingPathExtension().lastPathComponent ?? "导出") + ".html"
-        panel.message = "导出为自包含 HTML（含样式与内嵌图片）"
+        panel.message = "导出为自包含 HTML（含样式、代码高亮与内嵌图片）"
         guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let prepared = MarkdownParser.inlineLocalImages(bodyHTML, baseURL: sourceFileURL?.deletingLastPathComponent())
+
+        // 若无代码块或无 highlight.js，直接同步写出静态文档
+        guard prepared.contains("<pre"), let hljs = ResourceLoader.highlightScript() else {
+            writeHTMLDocument(body: prepared, to: url)
+            return
+        }
+
+        // 通过离屏 WebView 将代码块预着色为纯静态 `<span class="hljs-...">` 标签，产物无脚本即可带高亮
+        let session = ExportSession()
+        session.renderHighlightedBody(initialBody: prepared, highlightJS: hljs) { highlightedBody in
+            writeHTMLDocument(body: highlightedBody ?? prepared, to: url)
+        }
+    }
+
+    private static func writeHTMLDocument(body: String, to url: URL) {
         do {
-            let prepared = MarkdownParser.inlineLocalImages(bodyHTML, baseURL: sourceFileURL?.deletingLastPathComponent())
-            let document = HTMLTemplate.document(withBody: prepared)
+            let document = HTMLTemplate.document(withBody: body)
             try document.write(to: url, atomically: true, encoding: .utf8)
             presentDone("已导出 HTML：\(url.lastPathComponent)")
         } catch {
@@ -25,82 +46,37 @@ enum ExportService {
 
     // MARK: - 导出 PDF
 
-    /// PDF 规范页面上限 200in = 14400pt；96dpi 下即 19200px
-    private static let maxPDFHeightPx: CGFloat = 19200
-    private static let a4WidthPx: CGFloat = 794 // A4 @96dpi
-
     static func exportPDF(bodyHTML: String, sourceFileURL: URL?) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         panel.nameFieldStringValue = (sourceFileURL?.deletingPathExtension().lastPathComponent ?? "导出") + ".pdf"
-        panel.message = "导出为 PDF（A4 宽度，高度按内容自适应）"
+        panel.message = "导出为 PDF（浅色印刷排版，含代码语法高亮）"
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
         let prepared = MarkdownParser.inlineLocalImages(bodyHTML, baseURL: sourceFileURL?.deletingLastPathComponent())
         let html = HTMLTemplate.document(withBody: prepared)
-        let config = WKWebViewConfiguration()
-        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: a4WidthPx, height: 1123), configuration: config)
-        webView.navigationDelegate = ExportNavigationDelegate.shared
 
-        // 离屏 webView 不进视图树，必须由 delegate 强持有到流程结束，
-        // 否则函数返回后即被释放，didFinish 永不触发、导出静默失败
-        ExportNavigationDelegate.shared.retain(webView: webView) { [weak webView] in
-            guard let webView else { return }
-            pollReady(webView) {
-                measureAndCreate(webView: webView, url: url)
-            }
-        }
-        webView.loadHTMLString(html, baseURL: nil)
-    }
-
-    /// 轮询 document.readyState === 'complete'（图片为 data URI，随 DOM 解码，无需单独等待）
-    private static func pollReady(_ webView: WKWebView, completion: @escaping () -> Void) {
-        var attempts = 0
-        func check() {
-            attempts += 1
-            webView.evaluateJavaScript("document.readyState === 'complete'") { result, _ in
-                if (result as? Bool) == true || attempts > 100 { // 上限约 20s
-                    completion()
-                } else {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { check() }
-                }
-            }
-        }
-        check()
-    }
-
-    private static func measureAndCreate(webView: WKWebView, url: URL) {
-        webView.evaluateJavaScript("document.body.scrollHeight") { result, error in
-            let contentHeight = (result as? CGFloat) ?? 0
-            guard error == nil, contentHeight > 0 else {
-                ExportNavigationDelegate.shared.release()
-                presentError("测量文档高度失败，导出已取消。")
-                return
-            }
-            let truncated = contentHeight + 64 > maxPDFHeightPx
-            let height = min(contentHeight + 64, maxPDFHeightPx)
-            webView.frame = NSRect(x: 0, y: 0, width: a4WidthPx, height: height)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                let pdfConfig = WKPDFConfiguration()
-                pdfConfig.rect = NSRect(x: 0, y: 0, width: a4WidthPx, height: height)
-                webView.createPDF(configuration: pdfConfig) { pdfResult in
-                    ExportNavigationDelegate.shared.release() // 流程结束，释放离屏 webView
-                    switch pdfResult {
-                    case .success(let data):
-                        do {
-                            try data.write(to: url)
-                            if truncated {
-                                presentDone("已导出 PDF（内容超长，超出部分未包含）：\(url.lastPathComponent)")
-                            } else {
-                                presentDone("已导出 PDF：\(url.lastPathComponent)")
-                            }
-                        } catch {
-                            presentError("写入 PDF 失败：\(error.localizedDescription)")
-                        }
-                    case .failure(let error):
-                        presentError("生成 PDF 失败：\(error.localizedDescription)")
+        let session = ExportSession()
+        session.renderPDF(
+            fullHTML: html,
+            highlightJS: ResourceLoader.highlightScript(),
+            width: a4WidthPx,
+            maxHeight: maxPDFHeightPx
+        ) { result in
+            switch result {
+            case .success(let (data, truncated)):
+                do {
+                    try data.write(to: url, options: .atomic)
+                    if truncated {
+                        presentDone("已导出 PDF（文档超长，超出 200 英寸上限的部分已截断）：\(url.lastPathComponent)")
+                    } else {
+                        presentDone("已导出 PDF：\(url.lastPathComponent)")
                     }
+                } catch {
+                    presentError("写入 PDF 失败：\(error.localizedDescription)")
                 }
+            case .failure(let error):
+                presentError("生成 PDF 失败：\(error.localizedDescription)")
             }
         }
     }
@@ -126,32 +102,156 @@ enum ExportService {
     }
 }
 
-/// 离屏 WebView 的导航回调桥（静态实例保活 delegate，并强持有 webView 至流程结束）
-private final class ExportNavigationDelegate: NSObject, WKNavigationDelegate {
-    static let shared = ExportNavigationDelegate()
-    private var retainedWebView: WKWebView?
-    private var onFinish: (() -> Void)?
+// MARK: - 独立离屏渲染会话（支持并发导出，完成即自动销毁）
 
-    /// 强持有 webView 并挂载完成回调；流程结束调用 release() 释放
-    func retain(webView: WKWebView, onFinish: @escaping () -> Void) {
-        self.retainedWebView = webView
-        self.onFinish = onFinish
+private final class ExportSession: NSObject, WKNavigationDelegate {
+    private static var activeSessions = Set<ExportSession>()
+
+    private var webView: WKWebView?
+    private var onLoaded: (() -> Void)?
+
+    private func keepAlive() {
+        Self.activeSessions.insert(self)
     }
 
-    func release() {
-        onFinish = nil
-        retainedWebView = nil
+    private func finishAndRelease() {
+        onLoaded = nil
+        webView?.navigationDelegate = nil
+        webView = nil
+        Self.activeSessions.remove(self)
+    }
+
+    /// 离屏执行 highlight.js 提取静态高亮后的 `#md-root` innerHTML
+    func renderHighlightedBody(initialBody: String, highlightJS: String, completion: @escaping (String?) -> Void) {
+        keepAlive()
+        let config = WKWebViewConfiguration()
+        let scriptSource = highlightJS + "\n" + """
+        (function() {
+            if (window.hljs) {
+                document.querySelectorAll('pre code').forEach(function(el) {
+                    try { window.hljs.highlightElement(el); } catch (e) {}
+                });
+            }
+        })();
+        """
+        config.userContentController.addUserScript(
+            WKUserScript(source: scriptSource, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+        )
+
+        let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
+        wv.navigationDelegate = self
+        self.webView = wv
+
+        self.onLoaded = { [weak self] in
+            guard let self, let wv = self.webView else {
+                completion(nil)
+                return
+            }
+            wv.evaluateJavaScript("document.getElementById('md-root') ? document.getElementById('md-root').innerHTML : document.body.innerHTML") { [weak self] res, _ in
+                let html = res as? String
+                self?.finishAndRelease()
+                completion(html)
+            }
+        }
+
+        wv.loadHTMLString(HTMLTemplate.document(withBody: initialBody), baseURL: nil)
+    }
+
+    /// 离屏渲染印刷级浅色 PDF（含代码高亮与长代码自动折行）
+    func renderPDF(
+        fullHTML: String,
+        highlightJS: String?,
+        width: CGFloat,
+        maxHeight: CGFloat,
+        completion: @escaping (Result<(Data, Bool), Error>) -> Void
+    ) {
+        keepAlive()
+        let config = WKWebViewConfiguration()
+        let pdfEnhanceScript = (highlightJS ?? "") + "\n" + """
+        (function() {
+            if (window.hljs) {
+                document.querySelectorAll('pre code').forEach(function(el) {
+                    try { window.hljs.highlightElement(el); } catch (e) {}
+                });
+            }
+            // PDF 导出强制长代码行软折行，防止右侧代码被硬裁切丢失
+            document.querySelectorAll('pre').forEach(function(pre) {
+                pre.style.whiteSpace = 'pre-wrap';
+                pre.style.wordBreak = 'break-word';
+                pre.style.overflowX = 'visible';
+            });
+        })();
+        """
+        config.userContentController.addUserScript(
+            WKUserScript(source: pdfEnhanceScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+        )
+
+        let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: width, height: 1123), configuration: config)
+        // 强制浅色外观，防止 macOS 深色模式下导出整页黑底 PDF
+        wv.appearance = NSAppearance(named: .aqua)
+        wv.navigationDelegate = self
+        self.webView = wv
+
+        self.onLoaded = { [weak self] in
+            guard let self, let wv = self.webView else { return }
+            self.pollReady(wv) { [weak self] in
+                guard let self, let wv = self.webView else { return }
+                wv.evaluateJavaScript("Math.max(document.body.scrollHeight, document.documentElement.scrollHeight)") { [weak self] result, error in
+                    guard let self, let wv = self.webView else { return }
+                    let contentHeight = (result as? CGFloat) ?? 0
+                    guard error == nil, contentHeight > 0 else {
+                        self.finishAndRelease()
+                        completion(.failure(NSError(domain: "MDmaker", code: 10, userInfo: [NSLocalizedDescriptionKey: "测量文档高度失败"])))
+                        return
+                    }
+                    let truncated = contentHeight + 48 > maxHeight
+                    let height = min(max(contentHeight + 48, 400), maxHeight)
+                    wv.frame = NSRect(x: 0, y: 0, width: width, height: height)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                        guard let self, let wv = self.webView else { return }
+                        let pdfConfig = WKPDFConfiguration()
+                        pdfConfig.rect = NSRect(x: 0, y: 0, width: width, height: height)
+                        wv.createPDF(configuration: pdfConfig) { [weak self] pdfResult in
+                            self?.finishAndRelease()
+                            switch pdfResult {
+                            case .success(let data):
+                                completion(.success((data, truncated)))
+                            case .failure(let err):
+                                completion(.failure(err))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        wv.loadHTMLString(fullHTML, baseURL: nil)
+    }
+
+    private func pollReady(_ webView: WKWebView, completion: @escaping () -> Void) {
+        var attempts = 0
+        func check() {
+            attempts += 1
+            webView.evaluateJavaScript("document.readyState === 'complete'") { result, _ in
+                if (result as? Bool) == true || attempts > 80 {
+                    completion()
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { check() }
+                }
+            }
+        }
+        check()
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        onFinish?()
+        onLoaded?()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        release()
+        finishAndRelease()
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        release()
+        finishAndRelease()
     }
 }

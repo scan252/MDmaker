@@ -12,15 +12,27 @@ echo "━━━━━━━━━━━━━━━━━━━━━━━━�
 echo "  📦 打包 $APP_NAME v$VERSION"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo ""
+SDK_FLAGS=()
+if [ "$(xcode-select -p 2>/dev/null)" = "/Library/Developer/CommandLineTools" ] \
+   && [ ! -f "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ] \
+   && [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk" ]; then
+    SDK_FLAGS=(--sdk "/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk")
+fi
+
 echo "🔨 [1/5] 编译 release 版本..."
-swift build -c release
+swift build -c release "${SDK_FLAGS[@]}"
+BIN_DIR=$(swift build -c release "${SDK_FLAGS[@]}" --show-bin-path)
 echo ""
 echo "📁 [2/5] 构建 .app bundle..."
 rm -rf "$BUILD_DIR"
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 mkdir -p "$APP_BUNDLE/Contents/Resources"
-cp "$PROJECT_DIR/.build/release/$APP_NAME" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+cp "$BIN_DIR/$APP_NAME" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 cp "$PROJECT_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+cp "$PROJECT_DIR/Sources/MDmaker/Resources/highlight.min.js" "$APP_BUNDLE/Contents/Resources/highlight.min.js"
+if [ -d "$BIN_DIR/MDmaker_MDmaker.bundle" ]; then
+    cp -R "$BIN_DIR/MDmaker_MDmaker.bundle" "$APP_BUNDLE/Contents/Resources/"
+fi
 swift "$PROJECT_DIR/Scripts/generate-icon.swift" "$APP_BUNDLE/Contents/Resources/AppIcon.iconset" 2>/dev/null
 iconutil -c icns "$APP_BUNDLE/Contents/Resources/AppIcon.iconset" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns" 2>/dev/null
 rm -rf "$APP_BUNDLE/Contents/Resources/AppIcon.iconset"

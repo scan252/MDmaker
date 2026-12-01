@@ -1,93 +1,132 @@
 # MDmaker
 
-> 一个原生的 macOS Markdown 编辑器，SwiftUI + cmark-gfm 构建。
+> 原生轻量的 macOS Markdown 阅读器与编辑器，基于 SwiftUI + AppKit + WebKit + 内嵌 cmark-gfm 构建，安装包仅约 1MB，100% 离线零外部依赖。
 
-## 当前版本：v0.4.0
+## 当前版本：v0.5.0
 
-### ✅ 已实现功能
+### 核心特性
 
-- **三栏布局**：侧边栏文件浏览器 + 编辑器 + 实时预览，各面板切换不销毁状态
-- **文件夹工作区**：打开文件夹，侧边栏显示 `.md` / `.markdown` 文件树（含空文件夹）
-- **实时预览**：编辑时 300ms 防抖自动渲染；编辑器 → 预览滚动同步
-- **GFM 全量渲染**：表格、删除线、任务列表、自动链接（内嵌 cmark-gfm，tagfilter 过滤危险标签）
-- **代码高亮**：highlight.js 离线内嵌，深浅色双主题
-- **图片预览**：相对路径图片自动内联（支持中文/空格文件名），预览与导出自包含
-- **文件管理**：新建文件/文件夹、删除（移入废纸篓）、重命名，右键菜单操作
-- **文件监听**：FSEvents 自动刷新文件树；文件被外部修改时提示（重新加载 / 保留我的版本），保存前二次校验，不静默覆盖
-- **自动保存**：停止输入 1 秒落盘（菜单可关），切换文件/退出前强制落盘
-- **未保存保护**：切换文件或退出前提示保存；外部重载清空 undo 栈
-- **编辑增强**：Tab / Shift+Tab 块缩进、回车自动续写列表（无序/有序/任务，空项退出）、⌘B 加粗、⌘I 斜体、⌘K 链接、⌘F 查找条（系统菜单）、多行块缩进
-- **导出**：HTML（自包含）/ PDF（A4 宽度，内容高度自适应）
-- **窗口标题**：文件名 + 未保存标记；状态栏显示字数/行数/光标行列/保存状态
-- **深浅色跟随**：编辑器、预览、全部 UI 跟随系统外观即时切换
-- **双击打开**：Finder 双击 `.md` / `.markdown` 文件直接打开
-- **记忆工作区**：自动恢复上次文件夹，「打开最近使用」菜单
+#### 1. 阅读器优先体验
+- **三态视图无缝切换**：默认以清爽的 **阅读**（纯预览）模式打开文档，顶栏常驻 `阅读` / `分栏` / `编辑` 分段切换并自动记忆偏好；全局顶部工具栏与底部统计状态栏在任何模式下始终可用。
+- **自由拖拽分栏布局**：左侧文件树宽度（180~440pt）与分栏编辑/预览比例（25%~75%）均可自由拖拽调节，双击分栏中线一键恢复 50:50 对半分。
+- **文档大纲目录（TOC）**：基于 `cmark` AST 精准提取 H1~H6 标题结构（自动忽略代码块内 `#` 注释），阅读滚动自动高亮当前章节，点击平滑定位；正文标题自动生成 GitHub 兼容 `id` 锚点，文档内 `[目录](#章节)` 链接原生跳转。
+- **全模式页内查找 (`⌘F`)**：阅读模式下提供实时高亮搜索栏（显示命中计数、`Enter` / `⇧Enter` 或 `⌘G` / `⇧⌘G` 上下跳转、`Esc` 退出）；编辑模式下启用 macOS 原生内嵌查找替换栏。
+- **排版缩放与宽屏版心**：支持 `⌘+` / `⌘-` / `⌘0` 无刷缩放阅读与编辑字号；支持在标准居中阅读版心（800px）与宽屏版心（96%，适合超宽表格）间一键切换。
 
-### 快捷键
+#### 2. 完整 GFM 与现代排版扩展
+- **GFM 全语法 + 细节防误判**：支持表格、自动链接、脚注 (`[^1]`)、双波浪号删除线 `~~text~~`（单波浪号数值区间如 `10~20ms` 不会误触发删除线），内置 `tagfilter` 拦截危险标签。
+- **YAML Frontmatter 卡片**：自动识别文档首部 `---` 元数据块并渲染为顶部属性卡片，同时精准补偿正文与大纲行号。
+- **GitHub Alerts 提示块**：原生支持 `> [!NOTE]`、`> [!TIP]`、`> [!IMPORTANT]`、`> [!WARNING]`、`> [!CAUTION]` 五种语义提示卡片，深浅色双主题自适应。
+- **代码块增强**：内嵌 `highlight.js` 离线语法高亮，悬浮显示语言标签与一键「复制」按钮。
+- **可交互任务列表**：兼容紧凑与宽松任务列表，在阅读预览中直接点击复选框即可同步回写 Markdown 源码（自动跳过代码块内的示例文本）。
+- **图片灯箱与本地链接直通**：
+  - 点击预览图片弹出全屏毛玻璃灯箱（支持滚轮缩放查看细节、`Esc` 关闭）；
+  - 宽容解析含空格、中文、圆括号与引号标题的图片/链接路径（如 `![图](assets/arch (v2).png "架构")`）；
+  - 本地相对路径 / `file://` 图片自动内联为 Data URI（缓存绑定文件 `mtime` 与大小，外部覆盖同名图片后即时刷新；`.heic` / `.tiff` 自动转码）；
+  - 点击相对路径 `.md` 链接（含 `#anchor`）直接在应用内打开目标文档并定位章节。
+
+#### 3. 文件工作区与智能编辑
+- **直觉化打开与防工作区污染**：
+  - `⌘O` 同时支持选择单个 `.md` 文档或工作区文件夹，支持将文件/文件夹直接拖入窗口打开；
+  - 无工作区时按 `⌘N` 可直接创建新文档，欢迎页支持一键打开最近阅读文档与工作区；
+  - 从微信 / 企业微信 / Finder 双击打开外部单个 `.md` 时专注阅读，**不覆盖常驻工作区记忆，也不将临时缓存目录写入最近工作区**；
+  - 读取文件优先 UTF-8，自动兼容 UTF-16 与 GB18030 中文编码文档。
+- **顺滑侧边栏文件树**：点击文件夹**整行任意位置**即可展开/收起；内置文件名实时筛选框；文件夹置顶 + Finder 同款自然数字排序（`chapter2.md` 排在 `chapter10.md` 前）；自动跳过 `node_modules`、`__pycache__`、`DerivedData` 等构建目录，支持一键隐藏无文档空文件夹。
+- **Markdown 编辑增强**：
+  - `⌘B` 加粗、`⌘I` 斜体、`⌘⇧X` 删除线、`⌘⇧C` 行内代码、`⌘K` 智能链接（均支持二次按键可逆取消包裹与粗斜体叠加）；
+  - 回车自动续写无序/有序/任务列表（有序任务自动递增，嵌套空列表回车先退缩进、顶格空列表回车干净退出，代码块内绝不误续写）；
+  - **粘贴截图自动落盘**：在编辑器中直接 `⌘V` 粘贴剪贴板截图，自动保存至同目录 `assets/` 并插入相对路径语法。
+- **数据安全与高质量导出**：
+  - 停止输入 1s 自动保存；无本地修改时外部程序更新文件自动静默热刷新，有本地未保存修改时弹出冲突裁决横幅（支持外部删除后一键写回磁盘恢复）；
+  - 完善退出 (`⌘Q`) 与关窗 (`⌘W`) 未保存保护，支持关窗后点击 Dock 图标重唤醒；
+  - 导出自包含 HTML（预渲染静态代码高亮标签，无脚本依赖）与印刷级浅色 PDF（带代码高亮与长代码自动折行，不受系统深色模式干扰）。
+
+---
+
+### 快捷键一览
 
 | 快捷键 | 功能 |
 |---|---|
-| `⌘O` | 打开文件夹 |
-| `⌘⇧N` | 新建文件 |
-| `⌘S` | 手动保存（自动保存开启时通常不需要） |
-| `⌘R` | 刷新文件树 |
-| `⌘B` / `⌘I` / `⌘K` | 加粗 / 斜体 / 插入链接 |
-| `⌘F` | 查找（系统编辑菜单） |
-| `⌘\` | 切换侧边栏 |
-| `⌘⇧P` | 切换预览 |
-| `⌘⌥P` | 仅预览模式 |
+| `⌘O` / `⌘⇧O` | 打开文件或文件夹 / 专门打开工作区文件夹 |
+| `⌘N` / `⌘⇧N` | 新建文档（命名创建或选择保存路径）/ 当前目录快速新建 |
+| `⌘S` / `⌘R` | 保存当前文档 / 刷新文件树 |
+| `⌘1` / `⌘2` / `⌘3` | 切换至 阅读模式 / 分栏模式 / 编辑模式 |
+| `⌘E` | 在「阅读」与「编辑/分栏」间快速切换 |
+| `⌘\` / `⌘⇧T` | 切换左侧文件树 / 切换右侧文档大纲（TOC） |
+| `⌘F` / `⌘G` / `⇧⌘G` | 页内查找 / 下一个匹配项 / 上一个匹配项 |
+| `⌘+` / `⌘-` / `⌘0` | 放大字号 / 缩小字号 / 重置 100% 字号 |
+| `⌘B` / `⌘I` / `⌘⇧X` / `⌘⇧C` / `⌘K` | 加粗 / 斜体 / 删除线 / 行内代码 / 插入链接 |
+| `Tab` / `⇧Tab` | 单行或跨行块缩进 / 回退缩进 |
 
-### ⚠️ 当前版本限制
-
-- **纯文本编辑**：编辑器为纯文本模式，无 Markdown 语法高亮、无行号、无当前行高亮
-- **单向滚动同步**：编辑器同步预览，预览滚动不回写编辑器
-- **任务列表勾选**：预览中 checkbox 仅展示（pointer-events 关闭），勾选请编辑源码 `[ ]` / `[x]`
-- **单窗口单文件**：不支持多标签页/多窗口独立文档
-- **无全局搜索**：不支持跨文件搜索（⌘F 在当前文件内查找）
-- **无粘贴图片落盘**：图片语法 `![](path)` 可渲染，编辑器内不提供图片操作
+---
 
 ### 技术栈
 
-| 层 | 选型 |
+| 模块 | 选型 |
 |---|---|
-| UI | SwiftUI (macOS 14+) + AppKit (NSTextView / WKWebView) |
-| Markdown 渲染 | [cmark-gfm](https://github.com/github/cmark-gfm)（源码内嵌，含 GFM 扩展 + tagfilter） |
-| 代码高亮 | [highlight.js](https://highlightjs.org/) 11.9（bundle 内嵌） |
-| 文件监听 | FSEventStream |
-| 打包 | Shell 脚本 + `hdiutil` + `iconutil` + `codesign` |
+| 系统要求 | macOS 14.0+ (Apple Silicon / Intel) |
+| UI 框架 | SwiftUI + AppKit (`NSTextView` / `NSScrollView` / `NSWindowDelegate`) |
+| 预览与导出 | WebKit (`WKWebView` + 严格 CSP 隔离 + `WKUserScript`) |
+| Markdown 引擎 | [cmark-gfm](https://github.com/github/cmark-gfm)（C 源码内嵌，AST 大纲提取 + GFM 全扩展） |
+| 代码语法高亮 | [highlight.js](https://highlightjs.org/) 11.9（本地资源内嵌，深浅色双主题） |
+| 文件变更监听 | CoreServices `FSEventStream` |
 
-## 项目结构
+---
 
-```
+### 项目结构
+
+```text
 MDmaker/
-├── Package.swift              # Swift Package Manager 配置
-├── Info.plist                 # 统一维护的 App 配置
+├── Package.swift                              # SwiftPM 包与测试目标配置
+├── Info.plist                                 # 应用配置与 Markdown UTI 声明 (.md/.markdown/.mdown/.mkd)
+├── Scripts/
+│   ├── build-app.sh                           # 编译、打包资源与 ad-hoc 签名生成 MDmaker.app
+│   ├── generate-icon.swift                    # 矢量生成 AppIcon.icns
+│   └── package-dmg.sh                         # 生成压缩安装包 DMG
 ├── Sources/
-│   ├── cmark-gfm/             # 内嵌的 cmark-gfm C 源码（本地 target）
+│   ├── cmark-gfm/                             # 内嵌的 cmark-gfm C 源码 target
 │   └── MDmaker/
-│       ├── MDmakerApp.swift       # App 入口 + 菜单/快捷键 + onOpenURL
+│       ├── MDmakerApp.swift                   # 应用入口、菜单命令、窗口唤醒与退出生命周期
 │       ├── Models/
-│       │   ├── EditorState.swift  # 核心状态管理（保存/自动保存/外部修改检测）
-│       │   └── FileItem.swift     # 文件树节点模型
+│       │   ├── EditorState.swift              # 全局状态机（三态视图、工作区防污染、保存与冲突裁决）
+│       │   ├── FileItem.swift                 # 文件树节点与递归筛选模型
+│       │   └── HeadingItem.swift              # AST 大纲节点与渲染文档产物模型
+│       ├── Resources/
+│       │   └── highlight.min.js               # 离线语法高亮库
 │       ├── Services/
-│       │   ├── MarkdownParser.swift  # cmark-gfm 绑定 + 图片内联
-│       │   ├── HTMLTemplate.swift    # 预览/导出 CSS 与文档模板
-│       │   ├── FileService.swift     # 文件读写/扫描
-│       │   ├── FileWatcher.swift     # FSEvents 监听
-│       │   └── ExportService.swift   # 导出 HTML/PDF
+│       │   ├── MarkdownParser.swift           # cmark-gfm 解析、TOC/Frontmatter/Alerts/任务回写与图片内联
+│       │   ├── HTMLTemplate.swift             # 阅读器排版 CSS 与 WebView 交互增强运行时
+│       │   ├── FileService.swift              # 多编码读取、原子保存、自然排序扫描与粘贴图片落盘
+│       │   ├── FileWatcher.swift              # FSEvents 防抖目录监听
+│       │   ├── ExportService.swift            # 静态高亮 HTML 与浅色印刷级 PDF 导出
+│       │   └── ResourceLoader.swift           # 标准 App Bundle 安全资源加载器
 │       └── Views/
-│           ├── ContentView.swift       # 三栏布局 + 提示条
-│           ├── Editor/EditorView.swift # 编辑器（NSTextView 增强）
-│           ├── Sidebar/FileBrowserView.swift # 文件树
-│           └── Preview/                # WKWebView 预览
-└── MDmaker.app/               # 可直接运行的 app 包
+│           ├── ContentView.swift              # 常驻顶栏/状态栏、可拖拽分栏、欢迎页与拖拽打开
+│           ├── Editor/EditorView.swift        # 增强型 NSTextView 编辑器与纯逻辑辅助
+│           ├── Sidebar/FileBrowserView.swift  # 可控展开文件树、实时筛选框与命名弹窗
+│           └── Preview/
+│               ├── PreviewView.swift          # 阅读预览容器与页内查找栏
+│               ├── WebView.swift              # WKWebView 桥接与本地链接/任务/灯箱消息分发
+│               └── TableOfContentsView.swift  # 右侧文档大纲导航面板
+└── Tests/
+    └── MDmakerTests/
+        └── MDmakerTests.swift                 # 核心解析、编辑逻辑与状态机回归测试套件
 ```
 
-## 构建与运行
+---
+
+### 构建、测试与安装
 
 ```bash
-swift build -c release
-# 将 .build/release/MDmaker 复制进 MDmaker.app/Contents/MacOS/ 后 ad-hoc 签名
-```
+# 1. 构建 Release 版 MDmaker.app（含资源打包与 ad-hoc 签名）
+./Scripts/build-app.sh release
 
-直接打开归档目录中的 `MDmaker.app` 即可使用。
+# 2. 安装至应用程序目录
+cp -R MDmaker.app /Applications/
+
+# 3. 打包 DMG 分发镜像
+./Scripts/package-dmg.sh
+
+# 4. 运行回归测试
+swift test
+```
