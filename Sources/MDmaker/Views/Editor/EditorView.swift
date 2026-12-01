@@ -3,6 +3,7 @@ import AppKit
 
 struct EditorView: View {
     @EnvironmentObject var editorState: EditorState
+    @Binding var editorTopLine: Double
     @Binding var scrollRatio: CGFloat
     @Binding var cursorLine: Int
     @Binding var cursorColumn: Int
@@ -24,10 +25,20 @@ struct EditorView: View {
             fontSizePt: editorState.editorFontSizePt,
             jumpLine: editorState.editorJumpLine,
             jumpToken: editorState.editorJumpToken,
-            onScroll: { ratio in scrollRatio = ratio },
+            syncScrollLine: editorState.previewSyncScrollLine,
+            syncScrollToken: editorState.previewSyncScrollToken,
+            focusToken: editorState.editorFocusToken,
+            onScroll: { topLine, ratio in
+                editorTopLine = topLine
+                scrollRatio = ratio
+            },
             onCursorChange: { line, column in
                 cursorLine = line
                 cursorColumn = column
+                editorState.notifyActiveEditingLine(line)
+            },
+            onTextEditedAtLine: { line in
+                editorState.notifyActiveEditingLine(line)
             },
             onPasteError: { msg in
                 editorState.showError(message: msg)
@@ -345,6 +356,152 @@ enum EditorTextLogic {
     }
 }
 
+// MARK: - 轻量级原生 Markdown 语法着色器（严守 IME 组字边界，不改字符不污染 Undo）
+
+enum MarkdownSyntaxHighlighter {
+    private static let headingRegex = try! NSRegularExpression(pattern: "^(#{1,6})(\\s+)(.+)$", options: [.anchorsMatchLines])
+    private static let quoteRegex = try! NSRegularExpression(pattern: "^(\\s*>+.*)$", options: [.anchorsMatchLines])
+    private static let listMarkerRegex = try! NSRegularExpression(pattern: "^(\\s*)((?:[-*+]|\\d+[.)])(?:\\s+\\[[ xX]\\])?)(\\s+)", options: [.anchorsMatchLines])
+    private static let inlineCodeRegex = try! NSRegularExpression(pattern: "`[^`\\n]+`")
+    private static let boldRegex = try! NSRegularExpression(pattern: "\\*\\*[^*\\n]+\\*\\*")
+    private static let italicRegex = try! NSRegularExpression(pattern: "(?<!\\*)\\*[^*\\n]+\\*(?!\\*)")
+    private static let strikeRegex = try! NSRegularExpression(pattern: "~~[^~\\n]+~~")
+    private static let linkRegex = try! NSRegularExpression(pattern: "(!?\\[[^\\]\\n]*\\])(\\([^)\\n]+\\))")
+
+    static func apply(to textView: NSTextView, baseFontSize: CGFloat) {
+        guard !textView.hasMarkedText(),
+              let storage = textView.textStorage else { return }
+        let length = storage.length
+        let regularFont = NSFont.monospacedSystemFont(ofSize: baseFontSize, weight: .regular)
+        let boldFont = NSFont.monospacedSystemFont(ofSize: baseFontSize, weight: .semibold)
+        let headingFont = NSFont.monospacedSystemFont(ofSize: baseFontSize + 1.0, weight: .bold)
+        let italicFont = NSFontManager.shared.convert(regularFont, toHaveTrait: .italicFontMask)
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 5.0
+
+        textView.defaultParagraphStyle = paragraph
+        let defaultTyping: [NSAttributedString.Key: Any] = [
+            .font: regularFont,
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: paragraph
+        ]
+
+        guard length > 0 else {
+            textView.typingAttributes = defaultTyping
+            return
+        }
+
+        // 超长文档（>12万字符）仅设基础字体，确保百万字编辑零卡顿
+        if length > 120_000 {
+            storage.beginEditing()
+            storage.setAttributes(defaultTyping, range: NSRange(location: 0, length: length))
+            storage.endEditing()
+            textView.typingAttributes = defaultTyping
+            return
+        }
+
+        let text = storage.string
+        let nsText = text as NSString
+        let fullRange = NSRange(location: 0, length: length)
+
+        storage.beginEditing()
+        storage.setAttributes(defaultTyping, range: fullRange)
+
+        // 1. 扫描围栏代码块范围（代码块内部不做行内粗斜体/标题着色）
+        var codeFenceRanges: [NSRange] = []
+        var activeFence: MarkdownParser.FenceState?
+        var fenceStartLocation = 0
+        var pos = 0
+        while pos < length {
+            let lineRange = nsText.lineRange(for: NSRange(location: pos, length: 0))
+            let line = nsText.substring(with: lineRange).trimmingCharacters(in: .newlines)
+            let wasInFence = (activeFence != nil)
+            let toggled = MarkdownParser.updateFenceState(&activeFence, withLine: line)
+            if !wasInFence && toggled && activeFence != nil {
+                fenceStartLocation = lineRange.location
+            } else if wasInFence && toggled && activeFence == nil {
+                let end = lineRange.location + lineRange.length
+                codeFenceRanges.append(NSRange(location: fenceStartLocation, length: end - fenceStartLocation))
+            }
+            pos = lineRange.location + lineRange.length
+            if lineRange.length == 0 { break }
+        }
+        if activeFence != nil {
+            codeFenceRanges.append(NSRange(location: fenceStartLocation, length: length - fenceStartLocation))
+        }
+
+        func isInsideFence(_ r: NSRange) -> Bool {
+            for fr in codeFenceRanges {
+                if NSIntersectionRange(fr, r).length > 0 { return true }
+            }
+            return false
+        }
+
+        // 2. 先对代码块以外的区域应用 Markdown 结构高亮
+        for m in quoteRegex.matches(in: text, range: fullRange) where !isInsideFence(m.range) {
+            storage.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: m.range)
+        }
+
+        for m in listMarkerRegex.matches(in: text, range: fullRange) where !isInsideFence(m.range) {
+            storage.addAttributes([
+                .foregroundColor: NSColor.controlAccentColor,
+                .font: boldFont
+            ], range: m.range(at: 2))
+        }
+
+        for m in boldRegex.matches(in: text, range: fullRange) where !isInsideFence(m.range) {
+            storage.addAttribute(.font, value: boldFont, range: m.range)
+        }
+
+        for m in italicRegex.matches(in: text, range: fullRange) where !isInsideFence(m.range) {
+            storage.addAttribute(.font, value: italicFont, range: m.range)
+        }
+
+        for m in strikeRegex.matches(in: text, range: fullRange) where !isInsideFence(m.range) {
+            storage.addAttributes([
+                .foregroundColor: NSColor.tertiaryLabelColor,
+                .strikethroughStyle: NSUnderlineStyle.single.rawValue
+            ], range: m.range)
+        }
+
+        for m in linkRegex.matches(in: text, range: fullRange) where !isInsideFence(m.range) {
+            storage.addAttribute(.foregroundColor, value: NSColor.linkColor, range: m.range(at: 1))
+            storage.addAttribute(.foregroundColor, value: NSColor.tertiaryLabelColor, range: m.range(at: 2))
+        }
+
+        for m in inlineCodeRegex.matches(in: text, range: fullRange) where !isInsideFence(m.range) {
+            storage.addAttributes([
+                .foregroundColor: NSColor.systemRed,
+                .backgroundColor: NSColor.systemRed.withAlphaComponent(0.075)
+            ], range: m.range)
+        }
+
+        for m in headingRegex.matches(in: text, range: fullRange) where !isInsideFence(m.range) {
+            storage.addAttributes([
+                .foregroundColor: NSColor.tertiaryLabelColor,
+                .font: boldFont
+            ], range: m.range(at: 1))
+            storage.addAttributes([
+                .foregroundColor: NSColor.controlAccentColor,
+                .font: headingFont
+            ], range: m.range(at: 3))
+        }
+
+        // 3. 围栏代码块着色
+        let codeBlockBg = NSColor.controlAccentColor.withAlphaComponent(0.045)
+        for fr in codeFenceRanges {
+            storage.addAttributes([
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .backgroundColor: codeBlockBg
+            ], range: fr)
+        }
+
+        storage.endEditing()
+        textView.typingAttributes = defaultTyping
+    }
+}
+
 // MARK: - NSViewRepresentable 包装器
 
 struct MarkdownTextEditor: NSViewRepresentable {
@@ -355,8 +512,12 @@ struct MarkdownTextEditor: NSViewRepresentable {
     var fontSizePt: CGFloat = 14
     var jumpLine: Int?
     var jumpToken: Int = 0
-    var onScroll: ((CGFloat) -> Void)?
+    var syncScrollLine: Int?
+    var syncScrollToken: Int = 0
+    var focusToken: Int = 0
+    var onScroll: ((Double, CGFloat) -> Void)?
     var onCursorChange: ((Int, Int) -> Void)?
+    var onTextEditedAtLine: ((Int) -> Void)?
     var onPasteError: ((String) -> Void)?
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -368,16 +529,23 @@ struct MarkdownTextEditor: NSViewRepresentable {
         scrollView.drawsBackground = true
         scrollView.backgroundColor = .textBackgroundColor
 
-        let contentSize = scrollView.contentSize
-        let textView = EditorTextView(frame: NSRect(origin: .zero, size: contentSize))
-        configure(textView: textView, contentWidth: contentSize.width, context: context)
+        let initialWidth = max(scrollView.contentSize.width, 400)
+        let textView = EditorTextView(frame: NSRect(x: 0, y: 0, width: initialWidth, height: 400))
+        configure(textView: textView, contentWidth: initialWidth, context: context)
         scrollView.documentView = textView
 
         scrollView.contentView.postsBoundsChangedNotifications = true
+        scrollView.contentView.postsFrameChangedNotifications = true
         NotificationCenter.default.addObserver(
             context.coordinator,
             selector: #selector(Coordinator.scrollViewDidScroll(_:)),
             name: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
+        )
+        NotificationCenter.default.addObserver(
+            context.coordinator,
+            selector: #selector(Coordinator.clipViewFrameDidChange(_:)),
+            name: NSView.frameDidChangeNotification,
             object: scrollView.contentView
         )
         return scrollView
@@ -388,17 +556,15 @@ struct MarkdownTextEditor: NSViewRepresentable {
         textView.sourceFileURL = sourceFileURL
         textView.onPasteError = onPasteError
 
-        // 标准可伸缩容器配置，确保随窗口宽度自然折行且点击底部空白可聚焦
         textView.minSize = NSSize(width: 0, height: 0)
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
-        textView.textContainer?.containerSize = NSSize(width: max(contentWidth, 100), height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.containerSize = NSSize(width: max(contentWidth, 200), height: CGFloat.greatestFiniteMagnitude)
         textView.textContainer?.widthTracksTextView = true
-        textView.textContainerInset = NSSize(width: 24, height: 20)
+        textView.textContainerInset = NSSize(width: 26, height: 22)
 
-        // 启用系统顶部内嵌查找/替换条（⌘F）
         textView.usesFindBar = true
         textView.isIncrementalSearchingEnabled = true
 
@@ -412,51 +578,40 @@ struct MarkdownTextEditor: NSViewRepresentable {
         textView.drawsBackground = true
         textView.backgroundColor = .textBackgroundColor
         textView.textColor = .labelColor
-        textView.insertionPointColor = .controlTextColor
+        textView.insertionPointColor = .controlAccentColor
         textView.selectedTextAttributes = [.backgroundColor: NSColor.selectedTextBackgroundColor]
 
-        applyTypography(to: textView, fontSize: fontSizePt)
         textView.string = text
+        MarkdownSyntaxHighlighter.apply(to: textView, baseFontSize: fontSizePt)
         context.coordinator.lastContentID = "\(contentID)#\(loadGeneration)"
         context.coordinator.lastFontSize = fontSizePt
     }
 
-    private func applyTypography(to textView: EditorTextView, fontSize: CGFloat) {
-        let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = 4.5
-        textView.font = font
-        textView.defaultParagraphStyle = paragraph
-        textView.typingAttributes = [
-            .font: font,
-            .foregroundColor: NSColor.labelColor,
-            .paragraphStyle: paragraph
-        ]
-        if let storage = textView.textStorage, storage.length > 0 {
-            storage.addAttributes(
-                [.font: font, .paragraphStyle: paragraph],
-                range: NSRange(location: 0, length: storage.length)
-            )
-        }
-    }
-
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         guard let textView = nsView.documentView as? EditorTextView else { return }
+        context.coordinator.parent = self
         textView.sourceFileURL = sourceFileURL
         textView.onPasteError = onPasteError
+
+        // 0. 容器宽度同步（彻底修复从 0 宽纯阅读切入双栏编辑时的宽度刷新）
+        let cw = nsView.contentSize.width
+        if cw > 40 && abs(textView.frame.width - cw) > 1 {
+            textView.frame.size.width = cw
+            textView.textContainer?.containerSize = NSSize(width: cw, height: CGFloat.greatestFiniteMagnitude)
+        }
 
         // 1. 字号缩放联动
         if abs(context.coordinator.lastFontSize - fontSizePt) > 0.05 {
             context.coordinator.lastFontSize = fontSizePt
-            applyTypography(to: textView, fontSize: fontSizePt)
+            MarkdownSyntaxHighlighter.apply(to: textView, baseFontSize: fontSizePt)
         }
 
-        // 2. 切换文件或外部重载：重置文本、undo 栈与滚动位置
+        // 2. 切换文件或外部重载：重置文本、语法高亮、undo 栈与滚动位置
         let identity = "\(contentID)#\(loadGeneration)"
         if context.coordinator.lastContentID != identity {
             context.coordinator.lastContentID = identity
             textView.string = text
-            applyTypography(to: textView, fontSize: fontSizePt)
+            MarkdownSyntaxHighlighter.apply(to: textView, baseFontSize: fontSizePt)
             textView.undoManager?.removeAllActions()
             textView.setSelectedRange(NSRange(location: 0, length: 0))
             textView.suppressScrollEvent = true
@@ -464,12 +619,12 @@ struct MarkdownTextEditor: NSViewRepresentable {
             return
         }
 
-        // 3. 外部同步（例如在预览中点击任务 checkbox 修改了 editorContent）
+        // 3. 外部文本变更同步（例如在右侧预览点击了任务 checkbox）
         if !textView.hasMarkedText() && textView.string != text {
             let selectedRange = textView.selectedRange()
             let scrollOrigin = textView.enclosingScrollView?.contentView.bounds.origin ?? .zero
             textView.string = text
-            applyTypography(to: textView, fontSize: fontSizePt)
+            MarkdownSyntaxHighlighter.apply(to: textView, baseFontSize: fontSizePt)
             let safeLen = (text as NSString).length
             let clampedLoc = min(selectedRange.location, safeLen)
             let clampedLen = min(selectedRange.length, safeLen - clampedLoc)
@@ -478,16 +633,33 @@ struct MarkdownTextEditor: NSViewRepresentable {
             textView.scroll(scrollOrigin)
         }
 
-        // 4. TOC 或双击预览跳转指定行
+        // 4. TOC 或双击预览跳转指定行（移动光标并滚动到视口）
         if context.coordinator.lastJumpToken != jumpToken {
             context.coordinator.lastJumpToken = jumpToken
             if let line = jumpLine, line > 0 {
-                scrollToLine(line, in: textView)
+                scrollToLine(line, moveCaret: true, in: textView)
+            }
+        }
+
+        // 5. 预览区滚轮反向同步滚动（仅平滑滚视口，不打扰当前光标选区）
+        if context.coordinator.lastSyncScrollToken != syncScrollToken {
+            context.coordinator.lastSyncScrollToken = syncScrollToken
+            if let line = syncScrollLine, line > 0 {
+                scrollToLine(line, moveCaret: false, in: textView)
+            }
+        }
+
+        // 6. 切入双栏编辑或双击段落时自动赋予编辑器键盘焦点
+        if context.coordinator.lastFocusToken != focusToken {
+            context.coordinator.lastFocusToken = focusToken
+            DispatchQueue.main.async { [weak textView] in
+                guard let textView, let win = textView.window, textView.frame.width > 20 else { return }
+                win.makeFirstResponder(textView)
             }
         }
     }
 
-    private func scrollToLine(_ targetLine: Int, in textView: EditorTextView) {
+    private func scrollToLine(_ targetLine: Int, moveCaret: Bool, in textView: EditorTextView) {
         let nsText = textView.string as NSString
         var currentLine = 1
         var index = 0
@@ -505,8 +677,20 @@ struct MarkdownTextEditor: NSViewRepresentable {
         }
         let safeLoc = min(index, nsText.length)
         let lineRange = nsText.lineRange(for: NSRange(location: safeLoc, length: 0))
-        textView.setSelectedRange(NSRange(location: lineRange.location, length: 0))
-        textView.scrollRangeToVisible(lineRange)
+
+        textView.suppressScrollEvent = true
+        if moveCaret {
+            textView.setSelectedRange(NSRange(location: lineRange.location, length: 0))
+            textView.scrollRangeToVisible(lineRange)
+        } else if let lm = textView.layoutManager,
+                  let tc = textView.textContainer,
+                  let clipView = textView.enclosingScrollView?.contentView {
+            let glyphRange = lm.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
+            let rect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
+            let targetY = max(0, rect.origin.y + textView.textContainerInset.height - 18)
+            let maxScroll = max(0, textView.frame.height - clipView.bounds.height)
+            textView.scroll(NSPoint(x: 0, y: min(targetY, maxScroll)))
+        }
     }
 
     func makeCoordinator() -> Coordinator {
@@ -522,7 +706,10 @@ struct MarkdownTextEditor: NSViewRepresentable {
         var lastContentID: String = ""
         var lastFontSize: CGFloat = 14
         var lastJumpToken: Int = 0
+        var lastSyncScrollToken: Int = 0
+        var lastFocusToken: Int = 0
         private var lastScrollSent: Date = .distantPast
+        private var highlightWorkItem: DispatchWorkItem?
 
         init(parent: MarkdownTextEditor) {
             self.parent = parent
@@ -531,12 +718,37 @@ struct MarkdownTextEditor: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? EditorTextView else { return }
             parent.text = textView.string
+            let (line, _) = Self.cursorPosition(in: textView)
+            parent.onTextEditedAtLine?(line)
+
+            // 非输入法组字态下轻量刷新语法着色
+            highlightWorkItem?.cancel()
+            if !textView.hasMarkedText() {
+                let fontSize = parent.fontSizePt
+                let item = DispatchWorkItem { [weak textView] in
+                    guard let textView, !textView.hasMarkedText() else { return }
+                    MarkdownSyntaxHighlighter.apply(to: textView, baseFontSize: fontSize)
+                }
+                highlightWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: item)
+            }
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let textView = notification.object as? EditorTextView else { return }
+            textView.needsDisplay = true // 重绘当前光标行微底色
             let (line, column) = Self.cursorPosition(in: textView)
             parent.onCursorChange?(line, column)
+        }
+
+        @objc func clipViewFrameDidChange(_ notification: Notification) {
+            guard let clipView = notification.object as? NSClipView,
+                  let textView = clipView.documentView as? EditorTextView else { return }
+            let w = clipView.bounds.width
+            if w > 40 && abs(textView.frame.width - w) > 1 {
+                textView.frame.size.width = w
+                textView.textContainer?.containerSize = NSSize(width: w, height: CGFloat.greatestFiniteMagnitude)
+            }
         }
 
         @objc func scrollViewDidScroll(_ notification: Notification) {
@@ -546,15 +758,51 @@ struct MarkdownTextEditor: NSViewRepresentable {
                 textView.suppressScrollEvent = false
                 return
             }
+            // 0 宽隐藏态忽略布局滚动事件
+            guard clipView.bounds.width > 40 else { return }
+
             let now = Date()
-            guard now.timeIntervalSince(lastScrollSent) > 0.06 else { return }
+            guard now.timeIntervalSince(lastScrollSent) > 0.045 else { return }
             lastScrollSent = now
 
             let visible = clipView.bounds
             let documentHeight = max(textView.frame.height, 1)
             let scrollable = max(documentHeight - visible.height, 0)
             let ratio = scrollable > 0 ? min(max(visible.origin.y / scrollable, 0), 1) : 0
-            parent.onScroll?(ratio)
+            let topLine = Self.topVisibleLine(in: textView, visibleBounds: visible)
+            parent.onScroll?(topLine, ratio)
+        }
+
+        /// 计算当前编辑器视口顶部可见文本对应的精确行号（含行内小数进度）
+        private static func topVisibleLine(in textView: NSTextView, visibleBounds: NSRect) -> Double {
+            if visibleBounds.origin.y <= 4 { return 1.0 }
+            guard let lm = textView.layoutManager, let tc = textView.textContainer else { return 1.0 }
+            let inset = textView.textContainerInset
+            let probePoint = NSPoint(
+                x: max(0, inset.width + 4),
+                y: max(0, visibleBounds.origin.y + 12 - inset.height)
+            )
+            let glyphIndex = lm.glyphIndex(for: probePoint, in: tc)
+            let charIndex = lm.characterIndexForGlyph(at: glyphIndex)
+            let nsText = textView.string as NSString
+            guard charIndex <= nsText.length else { return 1.0 }
+
+            var line = 1
+            var i = 0
+            let limit = min(charIndex, nsText.length)
+            while i < limit {
+                let ch = nsText.character(at: i)
+                if ch == 0x0A {
+                    line += 1
+                } else if ch == 0x0D {
+                    if i + 1 < limit && nsText.character(at: i + 1) == 0x0A {
+                        i += 1
+                    }
+                    line += 1
+                }
+                i += 1
+            }
+            return Double(line)
         }
 
         private static func cursorPosition(in textView: NSTextView) -> (Int, Int) {
@@ -588,6 +836,44 @@ final class EditorTextView: NSTextView {
     var suppressScrollEvent = false
     var sourceFileURL: URL?
     var onPasteError: ((String) -> Void)?
+
+    // MARK: 当前光标所在行微底色高亮
+
+    override func drawBackground(in rect: NSRect) {
+        super.drawBackground(in: rect)
+        guard window?.firstResponder === self,
+              selectedRange().length == 0,
+              let lm = layoutManager,
+              let tc = textContainer else { return }
+
+        let nsText = string as NSString
+        let loc = min(selectedRange().location, nsText.length)
+        let lineCharRange = nsText.lineRange(for: NSRange(location: loc, length: 0))
+        let glyphRange = lm.glyphRange(forCharacterRange: lineCharRange, actualCharacterRange: nil)
+
+        var lineRect: NSRect
+        if glyphRange.length > 0 {
+            lineRect = lm.boundingRect(forGlyphRange: glyphRange, in: tc)
+        } else if lm.extraLineFragmentTextContainer != nil {
+            lineRect = lm.extraLineFragmentRect
+        } else if loc > 0 && lm.numberOfGlyphs > 0 {
+            lineRect = lm.lineFragmentRect(forGlyphAt: lm.numberOfGlyphs - 1, effectiveRange: nil)
+        } else {
+            return
+        }
+
+        let inset = textContainerInset
+        let fullRowRect = NSRect(
+            x: 0,
+            y: lineRect.origin.y + inset.height - 2,
+            width: bounds.width,
+            height: max(lineRect.height + 2, 22)
+        )
+        if fullRowRect.intersects(rect) {
+            NSColor.labelColor.withAlphaComponent(0.035).setFill()
+            fullRowRect.fill()
+        }
+    }
 
     // MARK: 菜单可达的格式化动作
 

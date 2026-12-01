@@ -182,19 +182,29 @@ struct MDmakerApp: App {
                 .disabled(editorState.selectedFileURL == nil || !editorState.viewMode.showsEditor)
             }
 
-            // MARK: - 视图菜单
+            // MARK: - 视图菜单（独立 Button 确保 ⌘1 / ⌘2 / ⌘3 快捷键 100% 生效）
             CommandMenu("视图") {
-                Picker("视图模式", selection: $editorState.viewMode) {
-                    Text("阅读模式").tag(ViewMode.read)
-                        .keyboardShortcut("1", modifiers: .command)
-                    Text("分栏模式").tag(ViewMode.split)
-                        .keyboardShortcut("2", modifiers: .command)
-                    Text("编辑模式").tag(ViewMode.source)
-                        .keyboardShortcut("3", modifiers: .command)
+                Button(editorState.viewMode == .read ? "✓ 阅读模式" : "阅读模式") {
+                    withAnimation(.easeInOut(duration: 0.2)) { editorState.viewMode = .read }
                 }
+                .keyboardShortcut("1", modifiers: .command)
                 .disabled(editorState.selectedFileURL == nil)
 
-                Button(editorState.viewMode == .read ? "切换到编辑/分栏" : "切换到纯阅读") {
+                Button(editorState.viewMode == .split ? "✓ 双栏编辑（实时预览）" : "双栏编辑（实时预览）") {
+                    withAnimation(.easeInOut(duration: 0.2)) { editorState.viewMode = .split }
+                }
+                .keyboardShortcut("2", modifiers: .command)
+                .disabled(editorState.selectedFileURL == nil)
+
+                Button(editorState.viewMode == .source ? "✓ 纯源码模式" : "纯源码模式") {
+                    withAnimation(.easeInOut(duration: 0.2)) { editorState.viewMode = .source }
+                }
+                .keyboardShortcut("3", modifiers: .command)
+                .disabled(editorState.selectedFileURL == nil)
+
+                Divider()
+
+                Button(editorState.viewMode == .read ? "进入双栏编辑" : "返回阅读模式") {
                     editorState.toggleReadEdit()
                 }
                 .keyboardShortcut("e", modifiers: .command)

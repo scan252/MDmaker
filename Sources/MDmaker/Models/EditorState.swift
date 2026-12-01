@@ -3,27 +3,35 @@ import AppKit
 import Combine
 import UniformTypeIdentifiers
 
-/// 主视图三态模式
+/// 主视图三态模式（参考 HackMD / Obsidian 清晰语义：阅读 vs 双栏实时编辑 vs 纯源码）
 enum ViewMode: String, CaseIterable, Identifiable {
-    case read = "read"     // 纯阅读（仅预览）
-    case split = "split"   // 分栏（左编辑 + 右预览）
-    case source = "source" // 纯源码（仅编辑）
+    case read = "read"     // 纯阅读（沉浸浏览，双击段落可直达双栏对应行）
+    case split = "split"   // 双栏编辑（左编辑 + 右实时同步预览，主编辑模式）
+    case source = "source" // 纯源码（全宽仅源码）
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
         case .read: return "阅读"
-        case .split: return "分栏"
-        case .source: return "编辑"
+        case .split: return "双栏编辑"
+        case .source: return "纯源码"
         }
     }
 
     var iconName: String {
         switch self {
-        case .read: return "doc.richtext"
+        case .read: return "book"
         case .split: return "rectangle.split.2x1"
-        case .source: return "curlybraces"
+        case .source: return "chevron.left.forwardslash.chevron.right"
+        }
+    }
+
+    var helpText: String {
+        switch self {
+        case .read: return "阅读模式 (⌘1)：沉浸浏览，双击任意段落可直接定位编辑"
+        case .split: return "双栏编辑 (⌘2)：一边编辑源码，一边实时查看阅读界面变化"
+        case .source: return "纯源码模式 (⌘3)：隐藏预览，全屏编写 Markdown 源码"
         }
     }
 
@@ -94,7 +102,18 @@ final class EditorState: ObservableObject {
             UserDefaults.standard.set(viewMode.rawValue, forKey: Self.viewModeKey)
             if viewMode != .read {
                 lastEditingMode = viewMode
-                // 退出纯阅读模式时自动收起预览搜索条，避免遮挡小分栏
+            }
+            // 从纯阅读切入双栏编辑或纯源码时：自动对齐到刚才阅读视口所在行，并聚焦编辑器可直接打字
+            if oldValue == .read && viewMode.showsEditor {
+                let targetLine = previewVisibleTopLine
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                    guard let self else { return }
+                    if targetLine > 1 {
+                        self.previewSyncScrollLine = targetLine
+                        self.previewSyncScrollToken += 1
+                    }
+                    self.editorFocusToken += 1
+                }
             }
         }
     }
@@ -136,12 +155,22 @@ final class EditorState: ObservableObject {
     @Published private(set) var previewFindStepToken: Int = 0
     @Published private(set) var previewFindForward: Bool = true
 
-    // MARK: - 跨组件滚动/定位信号
+    // MARK: - 跨组件滚动/定位/焦点同步信号
 
     @Published private(set) var headingScrollTarget: String?
     @Published private(set) var headingScrollToken: Int = 0
     @Published private(set) var editorJumpLine: Int?
     @Published private(set) var editorJumpToken: Int = 0
+    @Published private(set) var editorFocusToken: Int = 0
+
+    /// 预览视口当前顶部对应的源码行号（用于阅读切编辑时无缝对齐，以及预览->编辑器反向同步滚动）
+    var previewVisibleTopLine: Int = 1
+    @Published private(set) var previewSyncScrollLine: Int?
+    @Published private(set) var previewSyncScrollToken: Int = 0
+
+    /// 正在编辑的光标行（驱动双栏模式下右侧预览实时滚入视口并微光标记正在修改的段落）
+    @Published private(set) var activeEditingLine: Int = 0
+    @Published private(set) var activeEditingToken: Int = 0
 
     // MARK: - 自动保存与最近记录
 
@@ -171,6 +200,7 @@ final class EditorState: ObservableObject {
     private var loadedFileDate: Date?
     private var lastSelfSaveTime: Date = .distantPast
     private var autoSaveWorkItem: DispatchWorkItem?
+    private var renderWorkItem: DispatchWorkItem?
     private var scanGeneration = 0
 
     // MARK: - UserDefaults Keys
@@ -179,7 +209,7 @@ final class EditorState: ObservableObject {
     private static let autoSaveKey = "autoSaveEnabled"
     private static let recentFoldersKey = "recentFolders"
     private static let recentFilesKey = "recentFiles"
-    private static let viewModeKey = "preferredViewMode"
+    private static let viewModeKey = "preferredViewMode_v2"
     private static let showSidebarKey = "showSidebar"
     private static let showTOCKey = "showTOC"
     private static let wideLayoutKey = "wideReadingLayout"
@@ -225,14 +255,21 @@ final class EditorState: ObservableObject {
             self?.checkExternalChange()
         }
 
-        // 实时更新字符/行数状态，300ms 防抖执行 Markdown 完整解析与自动保存调度
+        // 极速实时渲染（常规文档 60ms，超过 30k 字符的大文档自适应 140ms），打字时右侧阅读界面实时同步变化
         $editorContent
+            .dropFirst()
             .removeDuplicates()
-            .debounce(for: .milliseconds(250), scheduler: DispatchQueue.main)
             .sink { [weak self] content in
                 guard let self else { return }
-                self.applyRenderedDocument(MarkdownParser.render(content), rawText: content)
-                self.scheduleAutoSave()
+                self.renderWorkItem?.cancel()
+                let delay: TimeInterval = content.utf16.count > 30_000 ? 0.14 : 0.06
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.applyRenderedDocument(MarkdownParser.render(content), rawText: content)
+                    self.scheduleAutoSave()
+                }
+                self.renderWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
             }
             .store(in: &cancellables)
 
@@ -379,11 +416,46 @@ final class EditorState: ObservableObject {
         scheduleAutoSave()
     }
 
-    /// 预览中双击某一段落：若在分栏模式直接定位编辑器光标行
+    /// 预览中双击某一段落：
+    /// - 若当前处于纯「阅读」模式：自动平滑展开为「双栏编辑」，并将左侧光标精准跳到所点段落行直接修改！
+    /// - 若已处于「双栏编辑」模式：直接将左侧光标跳到对应源码行并获焦
     func handlePreviewDoubleClick(line: Int) {
-        guard line > 0, viewMode.showsEditor else { return }
-        editorJumpLine = line
-        editorJumpToken += 1
+        guard line > 0 else { return }
+        if viewMode == .read {
+            previewVisibleTopLine = line
+            withAnimation(.easeInOut(duration: 0.2)) {
+                viewMode = .split
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                guard let self else { return }
+                self.editorJumpLine = line
+                self.editorJumpToken += 1
+                self.editorFocusToken += 1
+                self.notifyActiveEditingLine(line)
+            }
+        } else if viewMode.showsEditor {
+            editorJumpLine = line
+            editorJumpToken += 1
+            editorFocusToken += 1
+            notifyActiveEditingLine(line)
+        }
+    }
+
+    /// 预览区用户主动滚轮滚动时反向同步左侧编辑器位置
+    func handlePreviewUserScroll(topLine: Int) {
+        guard topLine > 0 else { return }
+        previewVisibleTopLine = topLine
+        if viewMode == .split {
+            previewSyncScrollLine = topLine
+            previewSyncScrollToken += 1
+        }
+    }
+
+    /// 编辑器正在输入或选中某行时，通知右侧预览跟随并柔和指示当前修改块
+    func notifyActiveEditingLine(_ line: Int) {
+        guard line > 0, viewMode == .split else { return }
+        activeEditingLine = line
+        activeEditingToken += 1
     }
 
     /// 预览中点击本地相对链接（如 `./other.md#install`）

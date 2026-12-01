@@ -19,9 +19,16 @@ struct WebView: NSViewRepresentable {
     let htmlBody: String
     let css: String
     let baseURL: URL?
+    /// 编辑器视口顶部精确行号（用于行级对齐同步滚动）
+    var editorTopLine: Double = 1.0
     var scrollRatio: CGFloat = 0
     var fontSizePx: Double = 15.5
     var wideLayout: Bool = false
+    var isSplitMode: Bool = false
+
+    // 正在编辑的光标行（驱动右侧预览跟随并柔和指示当前修改块）
+    var activeEditingLine: Int = 0
+    var activeEditingToken: Int = 0
 
     // 页内查找控制
     var findQuery: String = ""
@@ -39,6 +46,8 @@ struct WebView: NSViewRepresentable {
     var onFindResult: ((Int, Int) -> Void)?
     var onLocalLink: ((URL, String?) -> Void)?
     var onDoubleClickLine: ((Int) -> Void)?
+    var onPreviewUserScroll: ((Int) -> Void)?
+    var onVisibleLineChange: ((Int) -> Void)?
 
     private static let messageHandlerName = "mdmaker"
 
@@ -46,12 +55,10 @@ struct WebView: NSViewRepresentable {
         let config = WKWebViewConfiguration()
         let controller = config.userContentController
 
-        // 1. 注入 highlight.js（安全读取，不依赖 Bundle.module）
         if let hljs = ResourceLoader.highlightScript() {
             let hlScript = WKUserScript(source: hljs, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
             controller.addUserScript(hlScript)
         }
-        // 2. 注入预览交互增强运行时（代码复制、checkbox 回写、图片灯箱、页内查找、TOC 追踪）
         let runtimeScript = WKUserScript(
             source: HTMLTemplate.previewRuntimeScript,
             injectionTime: .atDocumentEnd,
@@ -70,16 +77,19 @@ struct WebView: NSViewRepresentable {
         let prepared = MarkdownParser.inlineLocalImages(htmlBody, baseURL: baseURL)
         coordinator.loadedRawBody = htmlBody
         coordinator.pendingRawBody = nil
+        coordinator.lastEditorTopLine = editorTopLine
         coordinator.lastScrollRatio = scrollRatio
         coordinator.lastFontSizePx = fontSizePx
         coordinator.lastWideLayout = wideLayout
+        coordinator.lastSplitMode = isSplitMode
         coordinator.isFirstLoad = true
 
         let fullHTML = HTMLTemplate.document(
             withBody: prepared,
             css: css,
             fontSizePx: fontSizePx,
-            wideLayout: wideLayout
+            wideLayout: wideLayout,
+            splitMode: isSplitMode
         )
         webView.loadHTMLString(fullHTML, baseURL: nil)
         return webView
@@ -89,7 +99,6 @@ struct WebView: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.parent = self
 
-        // 首次文档尚未加载完成：仅在内容相较初始加载发生变更时暂存待补注入内容，避免 didFinish 重复刷同一份 DOM
         if coordinator.isFirstLoad {
             if htmlBody != coordinator.loadedRawBody {
                 coordinator.pendingRawBody = htmlBody
@@ -101,27 +110,39 @@ struct WebView: NSViewRepresentable {
             return
         }
 
-        // 1. 字号与宽屏版心实时无刷更新
-        if abs(coordinator.lastFontSizePx - fontSizePx) > 0.05 || coordinator.lastWideLayout != wideLayout {
+        // 1. 字号、宽屏版心与分栏模式标记实时无刷更新
+        if abs(coordinator.lastFontSizePx - fontSizePx) > 0.05
+            || coordinator.lastWideLayout != wideLayout
+            || coordinator.lastSplitMode != isSplitMode {
             coordinator.lastFontSizePx = fontSizePx
             coordinator.lastWideLayout = wideLayout
-            coordinator.applyAppearance(fontSizePx: fontSizePx, wideLayout: wideLayout, to: nsView)
+            coordinator.lastSplitMode = isSplitMode
+            coordinator.applyAppearance(fontSizePx: fontSizePx, wideLayout: wideLayout, splitMode: isSplitMode, to: nsView)
         }
 
-        // 2. 文档内容增量更新（保持滚动位置）
+        // 2. 文档内容增量实时更新（保持滚动位置）
         if coordinator.loadedRawBody != htmlBody {
             coordinator.loadedRawBody = htmlBody
             let prepared = MarkdownParser.inlineLocalImages(htmlBody, baseURL: baseURL)
             coordinator.injectBody(prepared, into: nsView, keepScroll: true)
         }
 
-        // 3. 编辑器 -> 预览滚动同步
-        if abs(coordinator.lastScrollRatio - scrollRatio) > 0.0005 {
+        // 3. 编辑器 -> 预览基于 data-line 的行级精准滚动同步
+        if abs(coordinator.lastEditorTopLine - editorTopLine) > 0.02 || abs(coordinator.lastScrollRatio - scrollRatio) > 0.001 {
+            coordinator.lastEditorTopLine = editorTopLine
             coordinator.lastScrollRatio = scrollRatio
-            coordinator.applyScrollRatio(scrollRatio, to: nsView)
+            coordinator.applySourceLineScroll(line: editorTopLine, fallbackRatio: scrollRatio, to: nsView)
         }
 
-        // 4. TOC 点击滚动定位
+        // 4. 正在编辑的光标行实时跟随与微光标记
+        if coordinator.lastActiveEditingToken != activeEditingToken {
+            coordinator.lastActiveEditingToken = activeEditingToken
+            if isSplitMode && activeEditingLine > 0 {
+                coordinator.focusEditingLine(activeEditingLine, in: nsView)
+            }
+        }
+
+        // 5. TOC 点击滚动定位
         if coordinator.lastHeadingScrollToken != headingScrollToken {
             coordinator.lastHeadingScrollToken = headingScrollToken
             if let target = headingScrollTarget, !target.isEmpty {
@@ -129,7 +150,7 @@ struct WebView: NSViewRepresentable {
             }
         }
 
-        // 5. 页内查找状态同步
+        // 6. 页内查找状态同步
         if !isFindBarVisible {
             if coordinator.wasFindBarVisible {
                 coordinator.wasFindBarVisible = false
@@ -167,9 +188,12 @@ struct WebView: NSViewRepresentable {
         var pendingHeadingID: String?
         var isFirstLoad = true
 
+        var lastEditorTopLine: Double = 1.0
         var lastScrollRatio: CGFloat = 0
         var lastFontSizePx: Double = 15.5
         var lastWideLayout: Bool = false
+        var lastSplitMode: Bool = false
+        var lastActiveEditingToken: Int = 0
 
         var wasFindBarVisible = false
         var lastFindQuery = ""
@@ -188,16 +212,22 @@ struct WebView: NSViewRepresentable {
             webView.evaluateJavaScript(js, completionHandler: nil)
         }
 
-        func applyScrollRatio(_ ratio: CGFloat, to webView: WKWebView) {
-            let r = Double(max(min(ratio, 1), 0))
-            webView.evaluateJavaScript("window.__mdmaker && window.__mdmaker.scrollToRatio(\(r));", completionHandler: nil)
+        func applySourceLineScroll(line: Double, fallbackRatio: CGFloat, to webView: WKWebView) {
+            let r = Double(max(min(fallbackRatio, 1), 0))
+            let js = String(format: "window.__mdmaker && window.__mdmaker.scrollToSourceLine(%.3f, %.4f);", line, r)
+            webView.evaluateJavaScript(js, completionHandler: nil)
         }
 
-        func applyAppearance(fontSizePx: Double, wideLayout: Bool, to webView: WKWebView) {
+        func focusEditingLine(_ line: Int, in webView: WKWebView) {
+            webView.evaluateJavaScript("window.__mdmaker && window.__mdmaker.focusEditingLine(\(line));", completionHandler: nil)
+        }
+
+        func applyAppearance(fontSizePx: Double, wideLayout: Bool, splitMode: Bool, to webView: WKWebView) {
             let js = String(
-                format: "window.__mdmaker && window.__mdmaker.setAppearance(%.1f, %@);",
+                format: "window.__mdmaker && window.__mdmaker.setAppearance(%.1f, %@, %@);",
                 fontSizePx,
-                wideLayout ? "true" : "false"
+                wideLayout ? "true" : "false",
+                splitMode ? "true" : "false"
             )
             webView.evaluateJavaScript(js, completionHandler: nil)
         }
@@ -268,6 +298,20 @@ struct WebView: NSViewRepresentable {
                     }
                 }
 
+            case "previewUserScroll":
+                if let line = dict["line"] as? Int {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.parent.onPreviewUserScroll?(line)
+                    }
+                }
+
+            case "visibleLine":
+                if let line = dict["line"] as? Int {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.parent.onVisibleLineChange?(line)
+                    }
+                }
+
             default:
                 break
             }
@@ -304,7 +348,7 @@ struct WebView: NSViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard isFirstLoad else { return }
             isFirstLoad = false
-            // 仅当首次加载过程中内容又发生了变化时才执行补注入
+            applyAppearance(fontSizePx: parent.fontSizePx, wideLayout: parent.wideLayout, splitMode: parent.isSplitMode, to: webView)
             if let newerRaw = pendingRawBody, newerRaw != loadedRawBody {
                 loadedRawBody = newerRaw
                 pendingRawBody = nil

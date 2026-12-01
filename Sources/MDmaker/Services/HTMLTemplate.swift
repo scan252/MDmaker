@@ -69,6 +69,18 @@ struct HTMLTemplate {
             max-width: 96%;
         }
 
+        body.split-mode #md-root {
+            padding: 28px 30px 72px;
+        }
+
+        /* 双栏编辑模式下正在修改的段落柔和指示（纯阅读模式自动隐藏） */
+        body.split-mode .md-editing-active {
+            box-shadow: -3px 0 0 0 var(--link-color);
+            background-color: rgba(0, 122, 255, 0.045);
+            border-radius: 0 4px 4px 0;
+            transition: background-color 0.15s ease;
+        }
+
         /* ===== 标题与定位闪烁 ===== */
         h1, h2, h3, h4, h5, h6 {
             color: var(--text-color);
@@ -616,32 +628,82 @@ struct HTMLTemplate {
             }
         });
 
-        // 滚动监听：向 TOC 同步当前章节
+        // 滚动监听：向 TOC 同步当前章节 + 双向行级滚动同步
         let scrollTimer = null;
-        function reportActiveHeading() {
+        let lastUserWheelAt = 0;
+        let programmaticScrollUntil = 0;
+        let currentEditingLine = 0;
+
+        window.addEventListener('wheel', function() {
+            lastUserWheelAt = Date.now();
+        }, { passive: true });
+
+        function collectLineBlocks() {
             const root = document.getElementById('md-root');
-            if (!root) return;
-            const headings = root.querySelectorAll('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]');
-            if (!headings.length) return;
-            let activeId = headings[0].id;
-            const threshold = 90;
-            for (let i = 0; i < headings.length; i++) {
-                const rect = headings[i].getBoundingClientRect();
-                if (rect.top <= threshold) {
-                    activeId = headings[i].id;
+            if (!root) return [];
+            const nodes = root.querySelectorAll('[data-line]');
+            const list = [];
+            for (let i = 0; i < nodes.length; i++) {
+                const el = nodes[i];
+                const ln = parseInt(el.getAttribute('data-line') || '0', 10);
+                if (ln > 0) {
+                    const rect = el.getBoundingClientRect();
+                    list.push({ el: el, line: ln, docTop: rect.top + window.scrollY, height: rect.height });
+                }
+            }
+            list.sort(function(a, b) { return a.line - b.line || a.docTop - b.docTop; });
+            return list;
+        }
+
+        function computeTopVisibleLine() {
+            if (window.scrollY <= 8) return 1;
+            const blocks = collectLineBlocks();
+            if (!blocks.length) return 1;
+            const probeY = window.scrollY + 36;
+            let current = blocks[0].line;
+            for (let i = 0; i < blocks.length; i++) {
+                if (blocks[i].docTop <= probeY) {
+                    current = blocks[i].line;
                 } else {
                     break;
                 }
             }
-            post({ type: 'activeHeading', id: activeId });
+            return current;
+        }
+
+        function reportScrollState() {
+            const root = document.getElementById('md-root');
+            if (!root) return;
+            const headings = root.querySelectorAll('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]');
+            if (headings.length) {
+                let activeId = headings[0].id;
+                const threshold = 90;
+                for (let i = 0; i < headings.length; i++) {
+                    const rect = headings[i].getBoundingClientRect();
+                    if (rect.top <= threshold) {
+                        activeId = headings[i].id;
+                    } else {
+                        break;
+                    }
+                }
+                post({ type: 'activeHeading', id: activeId });
+            }
+
+            const topLine = computeTopVisibleLine();
+            const now = Date.now();
+            if (now - lastUserWheelAt < 380 && now > programmaticScrollUntil) {
+                post({ type: 'previewUserScroll', line: topLine });
+            } else {
+                post({ type: 'visibleLine', line: topLine });
+            }
         }
 
         window.addEventListener('scroll', function() {
             if (scrollTimer) return;
             scrollTimer = setTimeout(function() {
                 scrollTimer = null;
-                reportActiveHeading();
-            }, 90);
+                reportScrollState();
+            }, 65);
         }, { passive: true });
 
         // 页内查找高亮与导航
@@ -754,6 +816,39 @@ struct HTMLTemplate {
             post({ type: 'activeHeading', id: id });
         }
 
+        function applyEditingHighlight(line, ensureVisible) {
+            const root = document.getElementById('md-root');
+            if (!root) return;
+            root.querySelectorAll('.md-editing-active').forEach(function(el) {
+                el.classList.remove('md-editing-active');
+            });
+            currentEditingLine = line || 0;
+            if (!currentEditingLine || !document.body.classList.contains('split-mode')) return;
+
+            const blocks = collectLineBlocks();
+            if (!blocks.length) return;
+            // 选择 line <= currentEditingLine 的最深层（最后匹配）块元素
+            let match = blocks[0];
+            for (let i = 0; i < blocks.length; i++) {
+                if (blocks[i].line <= currentEditingLine) {
+                    match = blocks[i];
+                } else {
+                    break;
+                }
+            }
+            if (match && match.el) {
+                match.el.classList.add('md-editing-active');
+                if (ensureVisible) {
+                    const rect = match.el.getBoundingClientRect();
+                    const margin = 72;
+                    if (rect.top < margin || rect.bottom > window.innerHeight - margin) {
+                        programmaticScrollUntil = Date.now() + 260;
+                        match.el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                    }
+                }
+            }
+        }
+
         function enhanceAll() {
             const root = document.getElementById('md-root');
             if (!root) return;
@@ -767,7 +862,10 @@ struct HTMLTemplate {
                     focusCurrentHit(false);
                 }
             }
-            reportActiveHeading();
+            if (currentEditingLine > 0) {
+                applyEditingHighlight(currentEditingLine, false);
+            }
+            reportScrollState();
         }
 
         window.__mdmaker = {
@@ -779,22 +877,68 @@ struct HTMLTemplate {
                 root.innerHTML = html;
                 enhanceAll();
                 if (keepScroll) {
+                    programmaticScrollUntil = Date.now() + 120;
                     window.scrollTo(0, sy);
                 }
             },
+            scrollToSourceLine: function(targetLine, fallbackRatio) {
+                const scrollable = Math.max(document.documentElement.scrollHeight - window.innerHeight, 0);
+                if (scrollable <= 0) return;
+                programmaticScrollUntil = Date.now() + 220;
+                if (fallbackRatio >= 0.992) {
+                    window.scrollTo(0, scrollable);
+                    return;
+                }
+                if (targetLine <= 1.05 && fallbackRatio <= 0.008) {
+                    window.scrollTo(0, 0);
+                    return;
+                }
+                const blocks = collectLineBlocks();
+                if (!blocks.length) {
+                    window.scrollTo(0, scrollable * Math.max(0, Math.min(1, fallbackRatio)));
+                    return;
+                }
+                let prev = blocks[0];
+                let next = null;
+                for (let i = 0; i < blocks.length; i++) {
+                    if (blocks[i].line <= targetLine) {
+                        prev = blocks[i];
+                    } else {
+                        next = blocks[i];
+                        break;
+                    }
+                }
+                let targetDocY = prev.docTop;
+                if (next && next.line > prev.line) {
+                    const t = (targetLine - prev.line) / (next.line - prev.line);
+                    targetDocY = prev.docTop + (next.docTop - prev.docTop) * Math.max(0, Math.min(1, t));
+                }
+                window.scrollTo(0, Math.max(0, Math.min(scrollable, targetDocY - 24)));
+            },
             scrollToRatio: function(ratio) {
                 const scrollable = Math.max(document.documentElement.scrollHeight - window.innerHeight, 0);
+                programmaticScrollUntil = Date.now() + 180;
                 window.scrollTo(0, scrollable * Math.max(0, Math.min(1, ratio)));
             },
+            focusEditingLine: function(line) {
+                applyEditingHighlight(line, true);
+            },
             scrollToHeading: function(id) {
+                programmaticScrollUntil = Date.now() + 350;
                 scrollToHeading(id, true);
             },
-            setAppearance: function(fontSizePx, wideLayout) {
+            setAppearance: function(fontSizePx, wideLayout, splitMode) {
                 document.documentElement.style.setProperty('--doc-font-size', fontSizePx + 'px');
                 if (wideLayout) {
                     document.body.classList.add('wide-layout');
                 } else {
                     document.body.classList.remove('wide-layout');
+                }
+                if (splitMode) {
+                    document.body.classList.add('split-mode');
+                } else {
+                    document.body.classList.remove('split-mode');
+                    applyEditingHighlight(0, false);
                 }
             },
             findInPage: function(query) {
@@ -822,9 +966,13 @@ struct HTMLTemplate {
         withBody body: String,
         css: String = HTMLTemplate.css,
         fontSizePx: Double = 15.5,
-        wideLayout: Bool = false
+        wideLayout: Bool = false,
+        splitMode: Bool = false
     ) -> String {
-        let bodyClass = wideLayout ? " class=\"wide-layout\"" : ""
+        var classes: [String] = []
+        if wideLayout { classes.append("wide-layout") }
+        if splitMode { classes.append("split-mode") }
+        let bodyClass = classes.isEmpty ? "" : " class=\"\(classes.joined(separator: " "))\""
         let fontStyle = String(format: "--doc-font-size: %.1fpx;", fontSizePx)
         return """
         <!DOCTYPE html>

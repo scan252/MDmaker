@@ -4,7 +4,8 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject var editorState: EditorState
-    /// 编辑器滚动比例（0~1），由编辑器写入、预览读取
+    /// 编辑器视口顶部精确行号与比例（双向同步用）
+    @State private var editorTopLine: Double = 1.0
     @State private var editorScrollRatio: CGFloat = 0
     /// 光标行列（编辑态下底部状态栏展示）
     @State private var cursorLine: Int = 1
@@ -21,7 +22,7 @@ struct ContentView: View {
                 externalChangeBanner
             }
 
-            // 主工作区：左侧文件树 + 中部（编辑/阅读分栏） + 右侧大纲目录
+            // 主工作区：左侧文件树 + 中部（阅读 / 双栏实时编辑 / 纯源码） + 右侧大纲目录
             HStack(spacing: 0) {
                 if editorState.showSidebar {
                     FileBrowserView()
@@ -39,7 +40,7 @@ struct ContentView: View {
                 if editorState.showTOC && editorState.selectedFileURL != nil {
                     Divider()
                     TableOfContentsView()
-                        .frame(width: 220)
+                        .frame(width: 230)
                         .transition(.move(edge: .trailing))
                 }
             }
@@ -62,13 +63,12 @@ struct ContentView: View {
         .onAppear {
             AppDelegate.sharedEditorState = editorState
         }
-        // 切换文件时归零滚动同步比例与光标显示，防止旧文件的滚动比例污染新文件
         .onChange(of: editorState.loadGeneration) { _, _ in
+            editorTopLine = 1.0
             editorScrollRatio = 0
             cursorLine = 1
             cursorColumn = 1
         }
-        // 拖拽 .md 文件或文件夹进窗口直接打开
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             guard let provider = providers.first else { return false }
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
@@ -79,7 +79,6 @@ struct ContentView: View {
             }
             return true
         }
-        // 未保存确认对话框
         .alert("有未保存的修改", isPresented: $editorState.showSaveBeforeSwitchAlert) {
             Button("保存") {
                 editorState.confirmSaveAndProceed()
@@ -94,7 +93,6 @@ struct ContentView: View {
             let name = editorState.selectedFileURL?.lastPathComponent ?? "当前文件"
             Text("是否保存对「\(name)」的修改？")
         }
-        // 错误提示
         .alert("操作提示", isPresented: $editorState.showError) {
             Button("好", role: .cancel) {}
         } message: {
@@ -102,174 +100,171 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 全局常驻顶部工具栏（阅读/分栏/编辑全模式统一可见）
+    // MARK: - 全局常驻顶部工具栏（黄金三段式对称布局 + 大尺寸图文模式胶囊）
 
     private var globalToolbar: some View {
-        HStack(spacing: 10) {
-            // 左区：侧边栏、打开、新建
-            HStack(spacing: 6) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        editorState.showSidebar.toggle()
-                    }
-                } label: {
-                    Image(systemName: "sidebar.leading")
-                        .font(.system(size: 14))
-                        .foregroundStyle(editorState.showSidebar ? Color.accentColor : Color.primary)
-                        .frame(width: 26, height: 24)
-                }
-                .buttonStyle(.borderless)
-                .help("切换文件侧边栏 (⌘\\)")
-
-                Button {
-                    editorState.openDocumentOrFolder()
-                } label: {
-                    Image(systemName: "folder")
-                        .font(.system(size: 13.5))
-                        .frame(width: 26, height: 24)
-                }
-                .buttonStyle(.borderless)
-                .help("打开文档或文件夹... (⌘O)")
-
-                Button {
-                    editorState.requestCreateFile()
-                } label: {
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 13.5))
-                        .frame(width: 26, height: 24)
-                }
-                .buttonStyle(.borderless)
-                .help("新建 Markdown 文档 (⌘N)")
-            }
-
-            Divider()
-                .frame(height: 16)
-
-            // 中区：当前文档标题与路径操作菜单
-            if let fileURL = editorState.selectedFileURL {
-                Menu {
-                    Text(fileURL.path)
-                    Divider()
-                    Button("在 Finder 中显示") {
-                        NSWorkspace.shared.activateFileViewerSelecting([fileURL])
-                    }
-                    Button("复制文件路径") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(fileURL.path, forType: .string)
-                    }
-                    Button("将所在目录设为工作区") {
-                        editorState.promoteCurrentFileDirectoryToWorkspace()
-                    }
-                    Divider()
-                    Button("导出为 HTML...") {
-                        ExportService.exportHTML(
-                            bodyHTML: editorState.staticExportHTML,
-                            sourceFileURL: fileURL
-                        )
-                    }
-                    Button("导出为 PDF...") {
-                        ExportService.exportPDF(
-                            bodyHTML: editorState.staticExportHTML,
-                            sourceFileURL: fileURL
-                        )
-                    }
-                    Divider()
-                    Button("关闭当前文档") {
-                        if editorState.isModified && !editorState.autoSaveEnabled {
-                            _ = editorState.flushAutoSave()
-                        } else {
-                            if editorState.autoSaveEnabled { _ = editorState.flushAutoSave() }
-                            editorState.closeCurrentDocument()
+        ZStack {
+            HStack(spacing: 10) {
+                // 左区：侧边栏、打开、新建 + 紧凑型当前文档菜单
+                HStack(spacing: 4) {
+                    ToolbarIconButton(
+                        icon: "sidebar.leading",
+                        isActive: editorState.showSidebar,
+                        help: "切换文件侧边栏 (⌘\\)"
+                    ) {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            editorState.showSidebar.toggle()
                         }
                     }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "doc.text")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                        Text(fileURL.lastPathComponent)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        if editorState.isModified {
-                            Circle()
-                                .fill(Color.orange)
-                                .frame(width: 6, height: 6)
-                        }
+
+                    ToolbarIconButton(
+                        icon: "folder",
+                        help: "打开文档或文件夹... (⌘O)"
+                    ) {
+                        editorState.openDocumentOrFolder()
+                    }
+
+                    ToolbarIconButton(
+                        icon: "square.and.pencil",
+                        help: "新建 Markdown 文档 (⌘N)"
+                    ) {
+                        editorState.requestCreateFile()
                     }
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize(horizontal: false, vertical: true)
-                .help(fileURL.path)
-            } else {
-                Text("MDmaker")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer(minLength: 8)
-
-            // 右区：三态视图选择器 + 页内搜索 + 排版缩放 + TOC 大纲
-            if editorState.selectedFileURL != nil {
-                Picker("", selection: $editorState.viewMode) {
-                    ForEach(ViewMode.allCases) { mode in
-                        Text(mode.label).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 156)
-                .controlSize(.small)
-                .help("切换视图模式：阅读 (⌘1) / 分栏 (⌘2) / 编辑 (⌘3)，或按 ⌘E 快速切换")
 
                 Divider()
-                    .frame(height: 16)
+                    .frame(height: 18)
 
-                Button {
-                    editorState.triggerFind()
-                } label: {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(editorState.showPreviewFindBar ? Color.accentColor : Color.primary)
-                        .frame(width: 26, height: 24)
-                }
-                .buttonStyle(.borderless)
-                .help("在文档中查找 (⌘F)")
+                documentTitleMenu
 
-                Menu {
-                    Button("放大字号 (⌘+)") { editorState.zoomIn() }
-                    Button("缩小字号 (⌘-)") { editorState.zoomOut() }
-                    Button("实际大小 100% (⌘0)") { editorState.resetZoom() }
-                        .disabled(abs(editorState.zoomScale - 1.0) < 0.01)
-                    Divider()
-                    Toggle("宽屏阅读版心", isOn: $editorState.wideReadingLayout)
-                } label: {
-                    Image(systemName: "textformat.size")
-                        .font(.system(size: 13.5))
-                        .frame(width: 26, height: 24)
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("字号缩放与阅读版心")
+                Spacer(minLength: 16)
 
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        editorState.showTOC.toggle()
+                // 右区：页内查找 + 排版字号 + 大纲目录
+                if editorState.selectedFileURL != nil {
+                    HStack(spacing: 4) {
+                        ToolbarIconButton(
+                            icon: "magnifyingglass",
+                            isActive: editorState.showPreviewFindBar,
+                            help: "在文档中查找 (⌘F)"
+                        ) {
+                            editorState.triggerFind()
+                        }
+
+                        Menu {
+                            Button("放大字号 (⌘+)") { editorState.zoomIn() }
+                            Button("缩小字号 (⌘-)") { editorState.zoomOut() }
+                            Button("重置字号 100% (⌘0)") { editorState.resetZoom() }
+                                .disabled(abs(editorState.zoomScale - 1.0) < 0.01)
+                            Divider()
+                            Toggle("宽屏阅读版心", isOn: $editorState.wideReadingLayout)
+                        } label: {
+                            HStack(spacing: 2) {
+                                Image(systemName: "textformat.size")
+                                    .font(.system(size: 14, weight: .medium))
+                            }
+                            .frame(width: 32, height: 28)
+                            .contentShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("字号缩放与阅读版心")
+
+                        ToolbarIconButton(
+                            icon: "list.bullet.indent",
+                            isActive: editorState.showTOC,
+                            help: "切换文档大纲目录 (⌘⇧T)"
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                editorState.showTOC.toggle()
+                            }
+                        }
                     }
-                } label: {
-                    Image(systemName: "list.bullet.indent")
-                        .font(.system(size: 14))
-                        .foregroundStyle(editorState.showTOC ? Color.accentColor : Color.primary)
-                        .frame(width: 26, height: 24)
                 }
-                .buttonStyle(.borderless)
-                .help("切换文档大纲目录 (⌘⇧T)")
+            }
+
+            // 中区视觉重心：大尺寸图文三态切换器 [ 📖 阅读 | ◫ 双栏编辑 | </> 纯源码 ]
+            if editorState.selectedFileURL != nil {
+                ModeSwitcherBar(selection: Binding(
+                    get: { editorState.viewMode },
+                    set: { newMode in
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            editorState.viewMode = newMode
+                        }
+                    }
+                ))
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    @ViewBuilder
+    private var documentTitleMenu: some View {
+        if let fileURL = editorState.selectedFileURL {
+            Menu {
+                Text(fileURL.path)
+                Divider()
+                Button("在 Finder 中显示") {
+                    NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+                }
+                Button("复制文件路径") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(fileURL.path, forType: .string)
+                }
+                Button("将所在目录设为工作区") {
+                    editorState.promoteCurrentFileDirectoryToWorkspace()
+                }
+                Divider()
+                Button("导出为 HTML...") {
+                    ExportService.exportHTML(
+                        bodyHTML: editorState.staticExportHTML,
+                        sourceFileURL: fileURL
+                    )
+                }
+                Button("导出为 PDF...") {
+                    ExportService.exportPDF(
+                        bodyHTML: editorState.staticExportHTML,
+                        sourceFileURL: fileURL
+                    )
+                }
+                Divider()
+                Button("关闭当前文档") {
+                    if editorState.isModified && !editorState.autoSaveEnabled {
+                        _ = editorState.flushAutoSave()
+                    } else {
+                        if editorState.autoSaveEnabled { _ = editorState.flushAutoSave() }
+                        editorState.closeCurrentDocument()
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "doc.text.fill")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color.accentColor.opacity(0.85))
+                    Text(fileURL.lastPathComponent)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if editorState.isModified {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 7, height: 7)
+                    }
+                }
+                .padding(.vertical, 4)
+                .padding(.horizontal, 4)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .frame(maxWidth: 240, alignment: .leading)
+            .help(fileURL.path)
+        } else {
+            Text("MDmaker")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+        }
     }
 
     // MARK: - 主文档内容区（编辑器保活 + 可拖拽分栏比例 + 欢迎空状态）
@@ -281,7 +276,7 @@ struct ContentView: View {
         } else {
             GeometryReader { geo in
                 let totalW = max(geo.size.width, 1)
-                let dividerW: CGFloat = editorState.viewMode == .split ? 5 : 0
+                let dividerW: CGFloat = editorState.viewMode == .split ? 6 : 0
                 let availableW = max(totalW - dividerW, 1)
                 let editorW: CGFloat = {
                     switch editorState.viewMode {
@@ -299,8 +294,9 @@ struct ContentView: View {
                 }()
 
                 HStack(spacing: 0) {
-                    // 编辑器保活（切到阅读模式时 0 宽隐藏，保留 undo 栈与光标位置）
+                    // 左侧编辑器（保活，保留光标与 Undo 栈）
                     EditorView(
+                        editorTopLine: $editorTopLine,
                         scrollRatio: $editorScrollRatio,
                         cursorLine: $cursorLine,
                         cursorColumn: $cursorColumn
@@ -325,8 +321,8 @@ struct ContentView: View {
                         )
                     }
 
-                    // 预览保活（切到纯源码模式时 0 宽隐藏，避免 WebView 重建闪烁）
-                    PreviewView(scrollRatio: editorScrollRatio)
+                    // 右侧实时阅读预览（保活，切换不闪白）
+                    PreviewView(editorTopLine: editorTopLine, scrollRatio: editorScrollRatio)
                         .frame(width: previewW)
                         .opacity(editorState.viewMode.showsPreview ? 1 : 0)
                         .allowsHitTesting(editorState.viewMode.showsPreview)
@@ -336,21 +332,21 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 欢迎空状态（带最近阅读文档与文件夹一键直达）
+    // MARK: - 欢迎空状态
 
     private var welcomeEmptyView: some View {
         VStack(spacing: 22) {
             VStack(spacing: 10) {
                 Image(systemName: "doc.richtext")
-                    .font(.system(size: 46, weight: .light))
+                    .font(.system(size: 48, weight: .light))
                     .foregroundStyle(.secondary.opacity(0.65))
 
                 Text("打开 Markdown 文档或工作区")
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.primary)
 
                 Text("支持直接拖入 .md 文件或文件夹 · ⌘O 打开 · ⌘N 新建")
-                    .font(.system(size: 12))
+                    .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
             }
 
@@ -405,14 +401,14 @@ struct ContentView: View {
                             .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1)
                     )
                 }
-                .frame(width: 420)
+                .frame(width: 440)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(32)
     }
 
-    // MARK: - 全局底部状态栏（阅读与编辑模式共享）
+    // MARK: - 全局底部状态栏
 
     private var globalStatusBar: some View {
         HStack(spacing: 14) {
@@ -424,6 +420,9 @@ struct ContentView: View {
 
             if editorState.viewMode.showsEditor {
                 Text("第 \(cursorLine) 行，第 \(cursorColumn) 列")
+            } else {
+                Text("提示：双击任意段落可直接进入双栏定位编辑 (⌘E)")
+                    .foregroundStyle(.tertiary)
             }
 
             Spacer()
@@ -439,10 +438,10 @@ struct ContentView: View {
 
             saveStatusLabel
         }
-        .font(.system(size: 11))
+        .font(.system(size: 11.5))
         .foregroundStyle(.secondary)
         .padding(.horizontal, 14)
-        .padding(.vertical, 4)
+        .padding(.vertical, 5)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
@@ -453,7 +452,7 @@ struct ContentView: View {
                 .foregroundStyle(Color.orange)
         } else if editorState.autoSaveEnabled {
             Label(
-                editorState.isModified ? "即将自动保存…" : "已保存",
+                editorState.isModified ? "正在同步保存…" : "已保存",
                 systemImage: editorState.isModified ? "circle.dotted" : "checkmark.circle"
             )
             .foregroundStyle(editorState.isModified ? Color.secondary : Color.green)
@@ -470,8 +469,6 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
         }
     }
-
-    // MARK: - 窗口标题与外部冲突提示条
 
     private var windowTitle: String {
         guard let fileName = editorState.selectedFileURL?.lastPathComponent else {
@@ -525,6 +522,104 @@ struct ContentView: View {
     }
 }
 
+// MARK: - 大尺寸图文三态胶囊切换器 [ 📖 阅读 | ◫ 双栏编辑 | </> 纯源码 ]
+
+private struct ModeSwitcherBar: View {
+    @Binding var selection: ViewMode
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(ViewMode.allCases) { mode in
+                ModeTabButton(
+                    mode: mode,
+                    isSelected: selection == mode
+                ) {
+                    selection = mode
+                }
+            }
+        }
+        .padding(3)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.065))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
+    }
+}
+
+private struct ModeTabButton: View {
+    let mode: ViewMode
+    let isSelected: Bool
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: mode.iconName)
+                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+
+                Text(mode.label)
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+            }
+            .padding(.horizontal, 13)
+            .padding(.vertical, 5)
+            .background(
+                Group {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(nsColor: .controlBackgroundColor))
+                            .shadow(color: Color.black.opacity(0.10), radius: 2, x: 0, y: 1)
+                    } else if isHovered {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.primary.opacity(0.05))
+                    }
+                }
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(mode.helpText)
+    }
+}
+
+// MARK: - 顶栏标准大热区图标按钮
+
+private struct ToolbarIconButton: View {
+    let icon: String
+    var isActive: Bool = false
+    let help: String
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 14.5, weight: isActive ? .semibold : .regular))
+                .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+                .frame(width: 32, height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(
+                            isActive
+                                ? Color.accentColor.opacity(0.12)
+                                : (isHovered ? Color.primary.opacity(0.06) : Color.clear)
+                        )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(help)
+    }
+}
+
 // MARK: - 欢迎页最近打开项
 
 private struct WelcomeRecentRow: View {
@@ -568,12 +663,13 @@ private struct WelcomeRecentRow: View {
     }
 }
 
-// MARK: - 可拖拽纵向分割条（支持悬停拉伸光标与双击重置）
+// MARK: - 可拖拽纵向分割条
 
 struct VerticalSplitDivider: View {
     let onDrag: (CGFloat) -> Void
     var onDoubleClick: (() -> Void)? = nil
     @State private var isHovered = false
+    @State private var dragTracker = DragDeltaTracker()
 
     var body: some View {
         ZStack {
@@ -583,11 +679,11 @@ struct VerticalSplitDivider: View {
 
             if isHovered {
                 Rectangle()
-                    .fill(Color.accentColor.opacity(0.45))
+                    .fill(Color.accentColor.opacity(0.5))
                     .frame(width: 3)
             }
         }
-        .frame(width: 5)
+        .frame(width: 6)
         .contentShape(Rectangle())
         .onHover { hovering in
             if hovering && !isHovered {
@@ -607,7 +703,6 @@ struct VerticalSplitDivider: View {
         .gesture(
             DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { value in
-                    // 以增量方式通知父级（每次读取 translation 与上一次的差值）
                     dragTracker.report(currentX: value.location.x, startX: value.startLocation.x, handler: onDrag)
                 }
                 .onEnded { _ in
@@ -619,9 +714,8 @@ struct VerticalSplitDivider: View {
                 onDoubleClick?()
             }
         )
+        .help("左右拖拽调整比例，双击恢复 50:50 对半分")
     }
-
-    @State private var dragTracker = DragDeltaTracker()
 }
 
 private final class DragDeltaTracker {
@@ -680,7 +774,6 @@ private struct WindowCloseInterceptor: NSViewRepresentable {
             guard attachedWindow !== window else { return }
             attachedWindow = window
             window.delegate = self
-            // 防止关闭窗口时销毁底层窗口控制器，使 Dock 点击可秒级恢复显示
             window.isReleasedWhenClosed = false
         }
 
@@ -688,7 +781,6 @@ private struct WindowCloseInterceptor: NSViewRepresentable {
             guard editorState.handleWindowShouldClose(sender) else {
                 return false
             }
-            // 用 orderOut 隐藏而非销毁 SwiftUI 单例 Window，确保后续双击 .md 或点 Dock 图标 100% 正常唤起
             sender.orderOut(nil)
             return false
         }
